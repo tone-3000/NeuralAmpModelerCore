@@ -25,6 +25,11 @@
 // still built everywhere, deliberately: a tool that silently vanishes from some
 // configurations is a tool nobody notices has stopped compiling.
 
+// M_PI is not standard C++, and MSVC's <cmath> declares it only when asked.
+#if defined(_MSC_VER) && !defined(_USE_MATH_DEFINES)
+  #define _USE_MATH_DEFINES
+#endif
+
 #include <iostream>
 
 #if defined(NAM_ENABLE_A2_FAST)
