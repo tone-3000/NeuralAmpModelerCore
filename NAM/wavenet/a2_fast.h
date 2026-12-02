@@ -60,7 +60,7 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
 /// can assert that a specialised kernel agrees with the reference it claims to
 /// reproduce.
 ///
-/// \param channels 3 (A2 nano) or 8 (A2 standard); anything else throws.
+/// \param channels 3 (A2-Lite) or 8 (A2-Full); anything else throws.
 /// \param weights The A2 weight stream.
 /// \param sampleRate Expected sample rate, passed through to DSP.
 std::unique_ptr<DSP> create_a2_fast_reference_model(int channels, std::vector<float> weights, double sampleRate);

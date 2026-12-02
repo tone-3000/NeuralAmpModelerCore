@@ -34,10 +34,10 @@
 //
 //   target     submodel      C  tile  weights    C=8 conv loop
 //   ------------------------------------------------------------------
-//   AArch64    A2 nano       3    32  by-lane    --
-//   AArch64    A2 standard   8     8  by-lane    fold over lambdas
-//   ARMv7      A2 nano       3     8  broadcast  --
-//   ARMv7      A2 standard   8     8  broadcast  plain loop nest
+//   AArch64    A2-Lite       3    32  by-lane    --
+//   AArch64    A2-Full       8     8  by-lane    fold over lambdas
+//   ARMv7      A2-Lite       3     8  broadcast  --
+//   ARMv7      A2-Full       8     8  broadcast  plain loop nest
 //
 // "by-lane" is vfmaq_laneq_f32, which encodes the lane in the instruction;
 // "broadcast" is vld1q_dup_f32 at the point of use, because ARMv7 has no
@@ -48,12 +48,12 @@
 //
 //   part                  submodel      C  vs a2_fast  conditions
 //   ------------------------------------------------------------------
-//   Apple M2              A2 nano       3       2.00x  see note
-//   Apple M2              A2 standard   8       2.47x  see note
-//   Cortex-A76 (Pi 500)   A2 nano       3       2.87x  block 32
-//   Cortex-A76 (Pi 500)   A2 standard   8       2.40x  block 32
-//   Cortex-A17 (RK3288)   A2 nano       3       1.47x  block 32, 1416 MHz
-//   Cortex-A17 (RK3288)   A2 standard   8       1.42x  block 32, 1416 MHz
+//   Apple M2              A2-Lite       3       2.00x  see note
+//   Apple M2              A2-Full       8       2.47x  see note
+//   Cortex-A76 (Pi 500)   A2-Lite       3       2.87x  block 32
+//   Cortex-A76 (Pi 500)   A2-Full       8       2.40x  block 32
+//   Cortex-A17 (RK3288)   A2-Lite       3       1.47x  block 32, 1416 MHz
+//   Cortex-A17 (RK3288)   A2-Full       8       1.42x  block 32, 1416 MHz
 //
 // The M2 rows are carried from the Apple Silicon campaign these kernels came
 // out of, and have not been re-measured since; every other row is a direct
@@ -77,7 +77,7 @@
 //     max|diff| exactly zero, over a full render.
 //
 //   * The speed holds too, though the shape of the win is not the same. On an
-//     M2: 2.47x on A2 standard and 2.00x on A2 nano. On a Cortex-A76: 2.13x and
+//     M2: 2.47x on A2-Full and 2.00x on A2-Lite. On a Cortex-A76: 2.13x and
 //     2.94x. Faster on both parts, on both submodels. (At a 32-frame block the
 //     A76 reads 2.40x and 2.87x; see the table above.)
 //
@@ -87,7 +87,7 @@
 //     13.3, clock-pinned to 1416 MHz, over the same 523,808-frame render. Both
 //     submodels bit-identical to a2_fast, max|diff| exactly zero.
 //
-//   * A2 standard 78.79% -> 55.63% of one core and A2 nano 12.29% -> 8.36% at
+//   * A2-Full 78.79% -> 55.63% of one core and A2-Lite 12.29% -> 8.36% at
 //     32-frame blocks (1.416x and 1.470x). Smaller than the AArch64 wins, and
 //     on this part that is the difference between one instance per core with
 //     nothing left over and one with room for the rest of a signal chain.
@@ -198,7 +198,7 @@ namespace a2_fast
 {
 
 /// \brief Build the planar NEON model for an A2 submodel.
-/// \param channels 3 (A2 nano) or 8 (A2 standard); anything else yields nullptr.
+/// \param channels 3 (A2-Lite) or 8 (A2-Full); anything else yields nullptr.
 /// \param weights The A2 weight stream, consumed in A2FastModel's order.
 /// \param expected_sample_rate Passed through to DSP.
 /// \return The model, or nullptr when this channel count has no planar kernel

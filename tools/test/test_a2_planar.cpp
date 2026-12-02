@@ -1,7 +1,7 @@
 // Bit-identity verification for the planar NEON A2 kernels.
 //
-// The claim these kernels make is stronger than "close enough": for the A2 nano
-// and A2 standard shapes they produce the *same float32 bits* as the reference
+// The claim these kernels make is stronger than "close enough": for the A2-Lite
+// and A2-Full shapes they produce the *same float32 bits* as the reference
 // A2 fast path, sample for sample. This asserts exactly that -- memcmp, not a
 // tolerance -- across a spread of block sizes, including ones that exercise the
 // partial-tile and single-frame tails.
@@ -173,7 +173,7 @@ void check_channels(int channels)
 
   // Block sizes chosen to hit each path: below one vector, not a multiple of
   // four, exactly one vector, between one vector and one tile, the tile widths
-  // themselves (32 for nano, 8 for standard), and well past them.
+  // themselves (32 for A2-Lite, 8 for A2-Full), and well past them.
   for (const int block_size : {1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 31, 32, 33, 34, 64, 65, 128, 512})
   {
     auto reference = nam::wavenet::a2_fast::create_a2_fast_reference_model(channels, weights, 48000.0);
@@ -189,12 +189,12 @@ void check_channels(int channels)
 
 } // namespace
 
-void test_bit_identical_nano()
+void test_bit_identical_lite()
 {
   check_channels(3);
 }
 
-void test_bit_identical_standard()
+void test_bit_identical_full()
 {
   check_channels(8);
 }
@@ -220,8 +220,8 @@ void test_factory_selects_planar()
 
   #else // NAM_A2_PLANAR
 
-void test_bit_identical_nano() {}
-void test_bit_identical_standard() {}
+void test_bit_identical_lite() {}
+void test_bit_identical_full() {}
 void test_factory_selects_planar() {}
 
   #endif // NAM_A2_PLANAR

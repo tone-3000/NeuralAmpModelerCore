@@ -258,7 +258,7 @@ bool bench_model(const LoadedModel& m, const Options& o)
   reference->Reset(m.sample_rate, o.buffer_size);
   planar->Reset(m.sample_rate, o.buffer_size);
 
-  const std::string arch = (channels == 3) ? "A2 nano" : "A2 standard";
+  const std::string arch = (channels == 3) ? "A2-Lite" : "A2-Full";
   std::cout << "\n== " << m.path << (m.note.empty() ? "" : ("  [" + m.note + "]")) << "\n"
             << "   " << arch << ", " << channels << " channels, " << m.weights.size() << " weights; " << std::fixed
             << std::setprecision(2) << (total / m.sample_rate) << " s of audio per pass at "

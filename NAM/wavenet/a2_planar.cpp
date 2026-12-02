@@ -422,7 +422,7 @@ void RestoreRingFromCache(PlanarRing<C>& ring, const Cache& cache)
 }
 
 // =============================================================================
-// Channels == 3 (A2 nano)
+// Channels == 3 (A2-Lite)
 //
 // Reproduces a2_fast's `if constexpr (Channels == 3)` branch: the fully
 // unrolled scalar 3x3 GEMV, bias-seeded at tap 0, inputs in increasing order,
@@ -451,15 +451,15 @@ void RestoreRingFromCache(PlanarRing<C>& ring, const Cache& cache)
 /// exactly that step: 0.48 memory operations per FMA at tile 8, 1.13 at 12.
 /// Tile 8 is the last rung that fits, and it is the peak.
     #if defined(NAM_A2_PLANAR_A32)
-constexpr int kNanoTile = 8;
+constexpr int kLiteTile = 8;
     #else
-constexpr int kNanoTile = 32;
+constexpr int kLiteTile = 32;
     #endif
-constexpr int kNanoVecs = kNanoTile / 4;
+constexpr int kLiteVecs = kLiteTile / 4;
 
 /// One layer's weights, padded to four lanes so each group of three is a single
 /// vector load addressed by lane.
-struct NanoLayer
+struct LiteLayer
 {
   int kernel_size = 0;
   int dilation = 0;
@@ -473,13 +473,13 @@ struct NanoLayer
   std::array<float, 4> l1x1_b{};
 };
 
-class A2PlanarNano : public DSP
+class A2PlanarLite : public DSP
 {
   static constexpr int C = 3;
   using Ring = PlanarRing<C>;
 
 public:
-  A2PlanarNano(const std::vector<float>& weights, double expected_sample_rate)
+  A2PlanarLite(const std::vector<float>& weights, double expected_sample_rate)
   : DSP(/*in_channels=*/1, /*out_channels=*/1, expected_sample_rate)
   , _w(parse_weights<C>(weights))
   , _prewarm_samples(planar_prewarm_samples())
@@ -487,7 +487,7 @@ public:
     for (int li = 0; li < kNumLayers; li++)
     {
       const PlanarLayerWeights<C>& L = _w.layers[li];
-      NanoLayer& P = _p[li];
+      LiteLayer& P = _p[li];
       P.kernel_size = L.kernel_size;
       P.dilation = L.dilation;
       P.max_lookback = L.max_lookback;
@@ -513,7 +513,7 @@ public:
         _head_w4[static_cast<size_t>(k) * 4 + j] = _w.head_w[k][j];
   }
 
-  ~A2PlanarNano() override = default;
+  ~A2PlanarLite() override = default;
 
   int GetPrewarmSamples() override { return _prewarm_samples; }
 
@@ -619,7 +619,7 @@ private:
   void layer_forward(int li, int N)
   {
     Ring& R = _rings[li];
-    const NanoLayer& P = _p[li];
+    const LiteLayer& P = _p[li];
 
     const float* h[C] = {R.plane(0), R.plane(1), R.plane(2)};
     int tapb[K];
@@ -646,8 +646,8 @@ private:
     float* hs[C] = {hsum(0), hsum(1), hsum(2)};
 
     int f = 0;
-    for (; f + kNanoTile <= N; f += kNanoTile)
-      tile<K, kNanoVecs, StoreHead, DoL1x1>(P, h, tapb, f, d, hs);
+    for (; f + kLiteTile <= N; f += kLiteTile)
+      tile<K, kLiteVecs, StoreHead, DoL1x1>(P, h, tapb, f, d, hs);
     for (; f + 4 <= N; f += 4)
       tile<K, 1, StoreHead, DoL1x1>(P, h, tapb, f, d, hs);
     // What is left of a block that is not a multiple of four: two or three
@@ -668,7 +668,7 @@ private:
   /// registers across every tap instead of making a round trip to memory per
   /// tap per frame.
   template <int K, int NVEC, bool StoreHead, bool DoL1x1, int Lanes = 4>
-  NAM_A2_PLANAR_INLINE void tile(const NanoLayer& P, const float* const* h, const int (&tapb)[K], int f0,
+  NAM_A2_PLANAR_INLINE void tile(const LiteLayer& P, const float* const* h, const int (&tapb)[K], int f0,
                                  float* const* d, float* const* hs)
   {
     const LaneWeights<1> cb(P.conv_b.data());
@@ -711,7 +711,7 @@ private:
   /// reloading it here is cheaper than carrying it through the tap loop, which
   /// is what decides how wide the tile can usefully get.
   template <int K, int NVEC, bool StoreHead, bool DoL1x1, int Lanes>
-  NAM_A2_PLANAR_INLINE void post(const NanoLayer& P, const float* const* h, int last_tap, int f0,
+  NAM_A2_PLANAR_INLINE void post(const LiteLayer& P, const float* const* h, int last_tap, int f0,
                                  float32x4_t (&a0)[NVEC], float32x4_t (&a1)[NVEC], float32x4_t (&a2)[NVEC],
                                  float* const* d, float* const* hs)
   {
@@ -785,7 +785,7 @@ private:
   /// The last frame of a block that is one over a multiple of four. Same
   /// operation order as the vector path.
   template <int K, bool StoreHead, bool DoL1x1>
-  void frame_scalar(const NanoLayer& P, const float* const* h, const int (&tapb)[K], int f, float* const* d,
+  void frame_scalar(const LiteLayer& P, const float* const* h, const int (&tapb)[K], int f, float* const* d,
                     float* const* hs)
   {
     float a[C] = {P.conv_b[0], P.conv_b[1], P.conv_b[2]};
@@ -903,7 +903,7 @@ private:
   PlanarWeights<C> _w;
   int _prewarm_samples = 0;
 
-  std::array<NanoLayer, kNumLayers> _p;
+  std::array<LiteLayer, kNumLayers> _p;
   std::vector<float> _head_w4;
 
   std::array<Ring, kNumLayers> _rings;
@@ -921,7 +921,7 @@ private:
 };
 
 // =============================================================================
-// Channels == 8 (A2 standard)
+// Channels == 8 (A2-Full)
 //
 // Reproduces what a2_fast's Eigen expressions compute, including the per-tap
 // partial that is summed into the running total only at the end of the tap, and
@@ -1270,7 +1270,7 @@ private:
       for (int v = 0; v < NVEC; v++)
       {
         // The add against +0.0 in the store case is deliberate; see the note in
-        // the nano kernel's post().
+        // the A2-Lite kernel's post().
         if constexpr (StoreHead)
           store<Lanes>(p + 4 * v, vaddq_f32(zero, z[i][v]));
         else
@@ -1496,7 +1496,7 @@ private:
 std::unique_ptr<DSP> create_a2_planar_model(int channels, std::vector<float> weights, double expected_sample_rate)
 {
   if (channels == 3)
-    return std::make_unique<A2PlanarNano>(weights, expected_sample_rate);
+    return std::make_unique<A2PlanarLite>(weights, expected_sample_rate);
   if (channels == 8)
     return std::make_unique<A2PlanarFull>(weights, expected_sample_rate);
   return nullptr;
