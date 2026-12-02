@@ -174,7 +174,7 @@ void check_channels(int channels)
   // Block sizes chosen to hit each path: below one vector, not a multiple of
   // four, exactly one vector, between one vector and one tile, the tile widths
   // themselves (32 for nano, 8 for standard), and well past them.
-  for (const int block_size : {1, 3, 4, 7, 8, 15, 16, 31, 32, 33, 64, 65, 128, 512})
+  for (const int block_size : {1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 31, 32, 33, 34, 64, 65, 128, 512})
   {
     auto reference = nam::wavenet::a2_fast::create_a2_fast_reference_model(channels, weights, 48000.0);
     auto planar = nam::wavenet::a2_fast::create_a2_planar_model(channels, weights, 48000.0);

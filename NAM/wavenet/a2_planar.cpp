@@ -201,6 +201,27 @@ NAM_A2_PLANAR_INLINE float32x4_t round_now(float32x4_t v)
   return v;
 }
 
+/// Floats of slack after every buffer a kernel loads from. The last one to
+/// three frames of a block run through a four-frame kernel, which loads up to
+/// three frames past the block; only the block's own lanes are ever stored.
+constexpr int kLoadPad = 4;
+
+/// Store the first Lanes frames of `v`.
+template <int Lanes>
+NAM_A2_PLANAR_INLINE void store(float* dst, float32x4_t v)
+{
+  if constexpr (Lanes == 4)
+    vst1q_f32(dst, v);
+  else
+  {
+    vst1q_lane_f32(dst, v, 0);
+    if constexpr (Lanes > 1)
+      vst1q_lane_f32(dst + 1, v, 1);
+    if constexpr (Lanes > 2)
+      vst1q_lane_f32(dst + 2, v, 2);
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Weights
 //
@@ -298,26 +319,6 @@ PlanarWeights<C> parse_weights(const std::vector<float>& weights)
   return out;
 }
 
-/// A product that is rounded before it is used.
-///
-/// The C=8 path's mixin is `z += mixin * cond` with the multiply and the add
-/// rounded separately -- that is what Eigen does, and a fused multiply-add there
-/// would move the result by one ulp. In the vector paths that is spelled out in
-/// intrinsics; in the scalar tails, writing `a = a + m * cf` would let the
-/// compiler contract it. Routing the product through a NEON register keeps the
-/// two roundings whatever the compiler decides.
-inline float mul_rounded(float a, float b)
-{
-  float p = vget_lane_f32(vmul_f32(vdup_n_f32(a), vdup_n_f32(b)), 0);
-    #if defined(NAM_A2_PLANAR_A32)
-  // Routing through a vector register is enough on AArch64, where the pair is
-  // not contracted anyway. On ARMv7 the same barrier the vector path needs is
-  // applied here too, for the same reason and with the same cost: none.
-  __asm__("" : "+w"(p));
-    #endif
-  return p;
-}
-
 /// Receptive field, counted exactly as A2FastModel counts it, so the planar
 /// models warm up over the same number of samples as the code they replace.
 int planar_prewarm_samples()
@@ -367,7 +368,7 @@ struct PlanarRing
     lookback = max_lookback;
     cap = 2 * max_lookback + max_buffer;
     stride = cap;
-    data.assign(static_cast<size_t>(C) * stride, 0.0f);
+    data.assign(static_cast<size_t>(C) * stride + kLoadPad, 0.0f);
     wpos = max_lookback;
   }
 
@@ -572,8 +573,8 @@ protected:
 
     _stride = maxBufferSize;
     _layer_in.assign(static_cast<size_t>(C) * _stride, 0.0f);
-    _head_sum.assign(static_cast<size_t>(C) * _stride, 0.0f);
-    _cond.assign(static_cast<size_t>(maxBufferSize), 0.0f);
+    _head_sum.assign(static_cast<size_t>(C) * _stride + kLoadPad, 0.0f);
+    _cond.assign(static_cast<size_t>(maxBufferSize) + kLoadPad, 0.0f);
     _head_out.assign(static_cast<size_t>(maxBufferSize), 0.0f);
 
     for (int li = 0; li < kNumLayers; li++)
@@ -649,7 +650,14 @@ private:
       tile<K, kNanoVecs, StoreHead, DoL1x1>(P, h, tapb, f, d, hs);
     for (; f + 4 <= N; f += 4)
       tile<K, 1, StoreHead, DoL1x1>(P, h, tapb, f, d, hs);
-    for (; f < N; f++)
+    // What is left of a block that is not a multiple of four: two or three
+    // frames go through the four-frame kernel, which costs less than running
+    // them one at a time.
+    if (N - f == 3)
+      tile<K, 1, StoreHead, DoL1x1, 3>(P, h, tapb, f, d, hs);
+    else if (N - f == 2)
+      tile<K, 1, StoreHead, DoL1x1, 2>(P, h, tapb, f, d, hs);
+    else if (N - f == 1)
       frame_scalar<K, StoreHead, DoL1x1>(P, h, tapb, f, d, hs);
 
     if (next != nullptr)
@@ -659,7 +667,7 @@ private:
   /// NVEC x 4 frames, three channel accumulators per vector. z stays in
   /// registers across every tap instead of making a round trip to memory per
   /// tap per frame.
-  template <int K, int NVEC, bool StoreHead, bool DoL1x1>
+  template <int K, int NVEC, bool StoreHead, bool DoL1x1, int Lanes = 4>
   NAM_A2_PLANAR_INLINE void tile(const NanoLayer& P, const float* const* h, const int (&tapb)[K], int f0,
                                  float* const* d, float* const* hs)
   {
@@ -695,14 +703,14 @@ private:
       }
     }
 
-    post<K, NVEC, StoreHead, DoL1x1>(P, h, tapb[K - 1], f0, a0, a1, a2, d, hs);
+    post<K, NVEC, StoreHead, DoL1x1, Lanes>(P, h, tapb[K - 1], f0, a0, a1, a2, d, hs);
   }
 
   /// Everything after the conv: mixin, LeakyReLU, head_sum, layer1x1 residual.
   /// `last_tap` is the base of the offset-0 tap, i.e. this block's own input --
   /// reloading it here is cheaper than carrying it through the tap loop, which
   /// is what decides how wide the tile can usefully get.
-  template <int K, int NVEC, bool StoreHead, bool DoL1x1>
+  template <int K, int NVEC, bool StoreHead, bool DoL1x1, int Lanes>
   NAM_A2_PLANAR_INLINE void post(const NanoLayer& P, const float* const* h, int last_tap, int f0,
                                  float32x4_t (&a0)[NVEC], float32x4_t (&a1)[NVEC], float32x4_t (&a2)[NVEC],
                                  float* const* d, float* const* hs)
@@ -734,15 +742,15 @@ private:
         // is +0.0f, so storing would differ from a2_fast on a signed zero. One
         // vector add per four frames in one layer, and the exactness is then a
         // fact rather than an argument about whether that case can arise.
-        vst1q_f32(hs[0] + o, vaddq_f32(zero, a0[v]));
-        vst1q_f32(hs[1] + o, vaddq_f32(zero, a1[v]));
-        vst1q_f32(hs[2] + o, vaddq_f32(zero, a2[v]));
+        store<Lanes>(hs[0] + o, vaddq_f32(zero, a0[v]));
+        store<Lanes>(hs[1] + o, vaddq_f32(zero, a1[v]));
+        store<Lanes>(hs[2] + o, vaddq_f32(zero, a2[v]));
       }
       else
       {
-        vst1q_f32(hs[0] + o, vaddq_f32(vld1q_f32(hs[0] + o), a0[v]));
-        vst1q_f32(hs[1] + o, vaddq_f32(vld1q_f32(hs[1] + o), a1[v]));
-        vst1q_f32(hs[2] + o, vaddq_f32(vld1q_f32(hs[2] + o), a2[v]));
+        store<Lanes>(hs[0] + o, vaddq_f32(vld1q_f32(hs[0] + o), a0[v]));
+        store<Lanes>(hs[1] + o, vaddq_f32(vld1q_f32(hs[1] + o), a1[v]));
+        store<Lanes>(hs[2] + o, vaddq_f32(vld1q_f32(hs[2] + o), a2[v]));
       }
     }
 
@@ -767,15 +775,15 @@ private:
         o2 = L.fma<2>(o2, a0[v]);
         o2 = L.fma<5>(o2, a1[v]);
         o2 = L.fma<8>(o2, a2[v]);
-        vst1q_f32(d[0] + o, vaddq_f32(vld1q_f32(h[0] + last_tap + o), o0));
-        vst1q_f32(d[1] + o, vaddq_f32(vld1q_f32(h[1] + last_tap + o), o1));
-        vst1q_f32(d[2] + o, vaddq_f32(vld1q_f32(h[2] + last_tap + o), o2));
+        store<Lanes>(d[0] + o, vaddq_f32(vld1q_f32(h[0] + last_tap + o), o0));
+        store<Lanes>(d[1] + o, vaddq_f32(vld1q_f32(h[1] + last_tap + o), o1));
+        store<Lanes>(d[2] + o, vaddq_f32(vld1q_f32(h[2] + last_tap + o), o2));
       }
     }
   }
 
-  /// The last few frames of a block that is not a multiple of four. Same
-  /// operation order as the vector path, one frame at a time.
+  /// The last frame of a block that is one over a multiple of four. Same
+  /// operation order as the vector path.
   template <int K, bool StoreHead, bool DoL1x1>
   void frame_scalar(const NanoLayer& P, const float* const* h, const int (&tapb)[K], int f, float* const* d,
                     float* const* hs)
@@ -858,17 +866,22 @@ private:
       }
       vst1q_f32(out + f, vmulq_n_f32(y, scale));
     }
-    for (; f < N; f++)
+    if (f < N)
     {
-      float y = _w.head_b;
+      // The last one to three frames: one more four-frame chain, keeping only
+      // the block's own lanes. A frame on its own is the same chain, so this is
+      // never slower than running them one at a time.
+      float32x4_t y = vdupq_n_f32(_w.head_b);
       for (int k = 0; k < kHeadKernelSize; k++)
       {
-        const float* w = hw + static_cast<size_t>(k) * 4;
-        y = __builtin_fmaf(w[0], p[0][hb[k] + f], y);
-        y = __builtin_fmaf(w[1], p[1][hb[k] + f], y);
-        y = __builtin_fmaf(w[2], p[2][hb[k] + f], y);
+        const LaneWeights<1> W(hw + static_cast<size_t>(k) * 4);
+        y = W.fma<0>(y, vld1q_f32(p[0] + hb[k] + f));
+        y = W.fma<1>(y, vld1q_f32(p[1] + hb[k] + f));
+        y = W.fma<2>(y, vld1q_f32(p[2] + hb[k] + f));
       }
-      out[f] = y * scale;
+      float last[4];
+      vst1q_f32(last, vmulq_n_f32(y, scale));
+      std::copy(last, last + (N - f), out + f);
     }
   }
 
@@ -1044,7 +1057,7 @@ protected:
 
     _stride = maxBufferSize;
     _layer_in.assign(static_cast<size_t>(C) * _stride, 0.0f);
-    _cond.assign(static_cast<size_t>(maxBufferSize), 0.0f);
+    _cond.assign(static_cast<size_t>(maxBufferSize) + kLoadPad, 0.0f);
     _head_out.assign(static_cast<size_t>(maxBufferSize), 0.0f);
 
     for (int li = 0; li < kNumLayers; li++)
@@ -1116,8 +1129,15 @@ private:
       tile<K, kFullVecs, StoreHead, DoL1x1>(L, lt, h, tapb, f, d, hs);
     for (; f + 4 <= N; f += 4)
       tile<K, 1, StoreHead, DoL1x1>(L, lt, h, tapb, f, d, hs);
-    for (; f < N; f++)
-      frame_scalar<K, StoreHead, DoL1x1>(L, h, tapb, f, d, hs);
+    // What is left of a block that is not a multiple of four: two or three
+    // frames go through the four-frame kernel, which costs less than running
+    // them one at a time.
+    if (N - f == 3)
+      tile<K, 1, StoreHead, DoL1x1, 3>(L, lt, h, tapb, f, d, hs);
+    else if (N - f == 2)
+      tile<K, 1, StoreHead, DoL1x1, 2>(L, lt, h, tapb, f, d, hs);
+    else if (N - f == 1)
+      frame<K, StoreHead, DoL1x1>(L, h, tapb, f, d, hs);
 
     if (next != nullptr)
       next->commit(N);
@@ -1126,7 +1146,7 @@ private:
   /// NVEC x 4 frames. `z` is the running total across taps and `t` the current
   /// tap's partial -- both live at once, because that separation *is* a2_fast's
   /// association. z never reaches memory.
-  template <int K, int NVEC, bool StoreHead, bool DoL1x1>
+  template <int K, int NVEC, bool StoreHead, bool DoL1x1, int Lanes = 4>
   NAM_A2_PLANAR_INLINE void tile(const PlanarLayerWeights<C>& L, const float* lt, const float* const* h,
                                  const int (&tapb)[K], int f0, float* const* d, float* const* hs)
   {
@@ -1211,13 +1231,13 @@ private:
           z[i][v] = vaddq_f32(z[i][v], t[i][v]);
     }
 
-    post<K, NVEC, StoreHead, DoL1x1>(L, lt, h, tapb[K - 1], f0, z, d, hs);
+    post<K, NVEC, StoreHead, DoL1x1, Lanes>(L, lt, h, tapb[K - 1], f0, z, d, hs);
   }
 
   /// Everything after the conv: bias, mixin, LeakyReLU, head_sum, layer1x1
   /// residual -- in a2_fast's order, with the mixin's multiply and add rounded
   /// separately as Eigen rounds them.
-  template <int K, int NVEC, bool StoreHead, bool DoL1x1>
+  template <int K, int NVEC, bool StoreHead, bool DoL1x1, int Lanes>
   NAM_A2_PLANAR_INLINE void post(const PlanarLayerWeights<C>& L, const float* lt, const float* const* h, int last_tap,
                                  int f0, float32x4_t (&z)[C][NVEC], float* const* d, float* const* hs)
   {
@@ -1252,9 +1272,9 @@ private:
         // The add against +0.0 in the store case is deliberate; see the note in
         // the nano kernel's post().
         if constexpr (StoreHead)
-          vst1q_f32(p + 4 * v, vaddq_f32(zero, z[i][v]));
+          store<Lanes>(p + 4 * v, vaddq_f32(zero, z[i][v]));
         else
-          vst1q_f32(p + 4 * v, vaddq_f32(vld1q_f32(p + 4 * v), z[i][v]));
+          store<Lanes>(p + 4 * v, vaddq_f32(vld1q_f32(p + 4 * v), z[i][v]));
       }
     }
 
@@ -1276,44 +1296,53 @@ private:
           u = lw.fma<6>(u, z[6][v]);
           u = lw.fma<7>(u, z[7][v]);
           const float32x4_t prev = vld1q_f32(h[i] + last_tap + f0 + 4 * v);
-          vst1q_f32(d[i] + f0 + 4 * v, vaddq_f32(vaddq_f32(prev, u), bi));
+          store<Lanes>(d[i] + f0 + 4 * v, vaddq_f32(vaddq_f32(prev, u), bi));
         }
       }
     }
   }
 
-  /// The last few frames of a block that is not a multiple of four. Same
-  /// operation order as the vector path, one frame at a time.
+  /// The last frame of a block that is one over a multiple of four. One frame
+  /// has no neighbours to share a register with, so this one runs across the
+  /// eight channels instead, which is how a2_fast runs every frame. Per channel
+  /// it is the tile's operations in the tile's order.
   template <int K, bool StoreHead, bool DoL1x1>
-  void frame_scalar(const PlanarLayerWeights<C>& L, const float* const* h, const int (&tapb)[K], int f, float* const* d,
-                    float* const* hs)
+  void frame(const PlanarLayerWeights<C>& L, const float* const* h, const int (&tapb)[K], int f, float* const* d,
+             float* const* hs)
   {
-    float z[C];
-    for (int i = 0; i < C; i++)
-      z[i] = 0.0f;
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    float32x4_t z0 = zero, z1 = zero;
 
-    for (int k = 0; k < K; k++)
+    const float* w = L.conv_w.data();
+    for (int k = 0; k < K; k++, w += C * C)
     {
-      const float* wk = L.conv_w.data() + static_cast<size_t>(k) * C * C;
-      float t[C];
-      for (int i = 0; i < C; i++)
-        t[i] = 0.0f;
+      const int o = tapb[k] + f;
+      float32x4_t t0 = zero, t1 = zero;
       for (int j = 0; j < C; j++)
       {
-        const float s = h[j][tapb[k] + f];
-        for (int i = 0; i < C; i++)
-          t[i] = __builtin_fmaf(wk[static_cast<size_t>(j) * C + i], s, t[i]);
+        const float32x4_t s = vld1q_dup_f32(h[j] + o);
+        t0 = vfmaq_f32(t0, s, vld1q_f32(w + j * C));
+        t1 = vfmaq_f32(t1, s, vld1q_f32(w + j * C + 4));
       }
-      for (int i = 0; i < C; i++)
-        z[i] += t[i];
+      z0 = vaddq_f32(z0, t0);
+      z1 = vaddq_f32(z1, t1);
     }
 
+    // Bias, then the mixin as a product and a separate add; see post().
+    const float32x4_t slope = vdupq_n_f32(kLeakySlope);
     const float cf = _cond[f];
+    z0 = vaddq_f32(z0, vld1q_f32(L.conv_b.data()));
+    z1 = vaddq_f32(z1, vld1q_f32(L.conv_b.data() + 4));
+    z0 = vaddq_f32(z0, round_now(vmulq_n_f32(vld1q_f32(L.mixin_w.data()), cf)));
+    z1 = vaddq_f32(z1, round_now(vmulq_n_f32(vld1q_f32(L.mixin_w.data() + 4), cf)));
+    z0 = vbslq_f32(vcltq_f32(z0, zero), vmulq_f32(z0, slope), z0);
+    z1 = vbslq_f32(vcltq_f32(z1, zero), vmulq_f32(z1, slope), z1);
+
+    float z[C];
+    vst1q_f32(z, z0);
+    vst1q_f32(z + 4, z1);
     for (int i = 0; i < C; i++)
     {
-      float a = z[i] + L.conv_b[i];
-      a = a + mul_rounded(L.mixin_w[i], cf); // product then add, two roundings
-      z[i] = (a < 0.0f) ? a * kLeakySlope : a;
       if constexpr (StoreHead)
         hs[i][f] = 0.0f + z[i];
       else
@@ -1322,13 +1351,21 @@ private:
 
     if constexpr (DoL1x1)
     {
-      for (int i = 0; i < C; i++)
+      const float* lw = L.l1x1_w.data();
+      float32x4_t u0 = zero, u1 = zero;
+      for (int j = 0; j < C; j++)
       {
-        float u = 0.0f;
-        for (int j = 0; j < C; j++)
-          u = __builtin_fmaf(L.l1x1_w[static_cast<size_t>(j) * C + i], z[j], u);
-        d[i][f] = (h[i][tapb[K - 1] + f] + u) + L.l1x1_b[i];
+        const float32x4_t zj = vdupq_n_f32(z[j]);
+        u0 = vfmaq_f32(u0, zj, vld1q_f32(lw + j * C));
+        u1 = vfmaq_f32(u1, zj, vld1q_f32(lw + j * C + 4));
       }
+      float r[C];
+      for (int i = 0; i < C; i++)
+        r[i] = h[i][tapb[K - 1] + f];
+      vst1q_f32(r, vaddq_f32(vaddq_f32(vld1q_f32(r), u0), vld1q_f32(L.l1x1_b.data())));
+      vst1q_f32(r + 4, vaddq_f32(vaddq_f32(vld1q_f32(r + 4), u1), vld1q_f32(L.l1x1_b.data() + 4)));
+      for (int i = 0; i < C; i++)
+        d[i][f] = r[i];
     }
   }
 
@@ -1395,16 +1432,28 @@ private:
       }
       vst1q_f32(out + f, vmulq_n_f32(y, scale));
     }
-    for (; f < N; f++)
+    if (f < N)
     {
-      float y = _w.head_b;
+      // The last one to three frames: one more four-frame chain, keeping only
+      // the block's own lanes. A frame on its own is the same chain, so this is
+      // never slower than running them one at a time.
+      float32x4_t y = bias;
       for (int k = 0; k < kHeadKernelSize; k++)
       {
-        const float* wk = hw + static_cast<size_t>(k) * C;
-        for (int b = 0; b < C; b++)
-          y = __builtin_fmaf(wk[b], p[b][hb[k] + f], y);
+        const LaneWeights<C / 4> w(hw + static_cast<size_t>(k) * C);
+        const int o = hb[k] + f;
+        y = w.fma<0>(y, vld1q_f32(p[0] + o));
+        y = w.fma<1>(y, vld1q_f32(p[1] + o));
+        y = w.fma<2>(y, vld1q_f32(p[2] + o));
+        y = w.fma<3>(y, vld1q_f32(p[3] + o));
+        y = w.fma<4>(y, vld1q_f32(p[4] + o));
+        y = w.fma<5>(y, vld1q_f32(p[5] + o));
+        y = w.fma<6>(y, vld1q_f32(p[6] + o));
+        y = w.fma<7>(y, vld1q_f32(p[7] + o));
       }
-      out[f] = y * scale;
+      float last[4];
+      vst1q_f32(last, vmulq_n_f32(y, scale));
+      std::copy(last, last + (N - f), out + f);
     }
   }
 
