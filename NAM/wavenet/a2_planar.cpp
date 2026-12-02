@@ -321,9 +321,10 @@ PlanarWeights<C> parse_weights(const std::vector<float>& weights)
 
 /// Receptive field, counted exactly as A2FastModel counts it, so the planar
 /// models warm up over the same number of samples as the code they replace.
+/// On this base that is from 0: it predates upstream #300, which starts at 1.
 int planar_prewarm_samples()
 {
-  int prewarm = 1;
+  int prewarm = 0;
   for (int li = 0; li < kNumLayers; li++)
     prewarm += (kKernelSizes[li] - 1) * kDilations[li];
   prewarm += kHeadKernelSize - 1;
