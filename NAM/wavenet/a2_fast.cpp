@@ -774,10 +774,10 @@ struct A2FastConfig : public ModelConfig
   std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
   {
   #if defined(NAM_A2_PLANAR)
-    // On AArch64, prefer the planar NEON kernels. They are bit-identical to the
-    // reference model below -- same float32 bits out, sample for sample -- so
-    // this is a speed choice and nothing else. A channel count they do not cover
-    // returns nullptr and falls through.
+    // Where they are built (see a2_planar.h), prefer the planar kernels. They
+    // are bit-identical to the reference model below -- same float32 bits out,
+    // sample for sample -- so this is a speed choice and nothing else. A channel
+    // count they do not cover returns nullptr and falls through.
     if (auto planar = create_a2_planar_model(channels, weights, sampleRate))
       return planar;
   #endif

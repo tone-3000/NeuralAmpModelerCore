@@ -1,4 +1,4 @@
-// Bit-identity verification for the planar NEON A2 kernels.
+// Bit-identity verification for the planar A2 kernels.
 //
 // The claim these kernels make is stronger than "close enough": for the A2-Lite
 // and A2-Full shapes they produce the *same float32 bits* as the reference
@@ -6,9 +6,10 @@
 // tolerance -- across a spread of block sizes, including ones that exercise the
 // partial-tile and single-frame tails.
 //
-// Built only where the planar kernels exist (AArch64 with the A2 fast
-// path on). Everywhere else the test bodies compile to nothing, so run_tests
-// calls them unconditionally and they cost nothing on other targets.
+// Built only where the planar kernels exist (the targets a2_planar.h lists,
+// with the A2 fast path on). Everywhere else the test bodies compile to
+// nothing, so run_tests calls them unconditionally and they cost nothing on
+// other targets.
 
 #if defined(NAM_ENABLE_A2_FAST)
 
@@ -173,7 +174,7 @@ void check_channels(int channels)
 
   // Block sizes chosen to hit each path: below one vector, not a multiple of
   // four, exactly one vector, between one vector and one tile, the tile widths
-  // themselves (32 for A2-Lite, 8 for A2-Full), and well past them.
+  // themselves (4, 8 or 32, by target and model), and well past them.
   for (const int block_size : {1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 31, 32, 33, 34, 64, 65, 128, 512})
   {
     auto reference = nam::wavenet::a2_fast::create_a2_fast_reference_model(channels, weights, 48000.0);

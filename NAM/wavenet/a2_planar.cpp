@@ -16,12 +16,20 @@
     #include <utility>
     #include <vector>
 
-    #include <arm_neon.h>
+    #if defined(NAM_A2_PLANAR_X86)
+      #include <emmintrin.h>
+    #else
+      #include <arm_neon.h>
+    #endif
 
     #include "a2_fast.h"
 
 // =============================================================================
-// Planar NEON kernels for the A2 fast path.
+// Planar kernels for the A2 fast path.
+//
+// Written in NEON. On x86-64 the same code runs on SSE2, through the shim
+// further down that defines the NEON operations it uses; wherever this file
+// says "FMA", that build multiplies and then adds, as its reference does.
 //
 // Both kernels are bit-identical to the A2FastModel<Channels> they replace, over
 // the whole of a 523,808-frame test render. That is the point of the design, so
@@ -99,37 +107,146 @@ namespace
 // only the pointer.
 // -----------------------------------------------------------------------------
 
-    #if defined(NAM_A2_PLANAR_A32)
 // The kernel's premise is that the accumulators stay in registers across the tap
 // loop, which stops being true the moment a tile helper is left out of line: the
 // accumulator arrays are passed by reference, so a call boundary spills them.
-// GCC inlines these on its own. Clang, measured on this target, does not -- it
-// leaves the helpers out of line and spends 164 loads and 39 stores to do 87
-// FMAs, which costs most of the win. Forcing the decision is free where the
+//
+// ARMv7: GCC inlines these on its own. Clang, measured on this target, does not
+// -- it leaves the helpers out of line and spends 164 loads and 39 stores to do
+// 87 FMAs, which costs most of the win. Forcing the decision is free where the
 // compiler was going to make it anyway.
+//
+// x86-64: MSVC is the compiler that needs telling. Left to choose, it is 13%
+// slower on A2-Lite and 3% slower on A2-Full; GCC and Clang measure the
+// same either way.
+    #if defined(NAM_A2_PLANAR_X86) && defined(_MSC_VER) && !defined(__clang__)
+      #define NAM_A2_PLANAR_INLINE __forceinline
+    #elif defined(NAM_A2_PLANAR_A32) || defined(NAM_A2_PLANAR_X86)
       #define NAM_A2_PLANAR_INLINE inline __attribute__((always_inline))
     #else
       #define NAM_A2_PLANAR_INLINE inline
     #endif
 
+// ARMv7 and x86-64 share the two shapes that follow from having 16 registers
+// and no multiply-accumulate against one element of a vector: weights are
+// broadcast from memory at the point of use, and the C=8 conv is a plain loop
+// nest. Tile widths are not part of this; they are set per target below.
+    #if defined(NAM_A2_PLANAR_A32) || defined(NAM_A2_PLANAR_X86)
+      #define NAM_A2_PLANAR_BROADCAST 1
+    #endif
+
+    #if defined(NAM_A2_PLANAR_X86)
+// -----------------------------------------------------------------------------
+// x86-64: the NEON operations the kernels are written in, in SSE2
+//
+// The kernels below are one engine, and this is what lets them stay one: rather
+// than a second copy of every loop with different intrinsics in it, the eleven
+// operations they use are defined here under the names they already have. None
+// of this is compiled for ARM.
+//
+// Each is the same-width SSE2 operation except vfmaq_f32, and that one is the
+// whole point. On ARM it is a fused multiply-add because the reference's own
+// arithmetic is fused there. On x86-64 at its SSE2 baseline there is no FMA
+// instruction for a compiler to contract into, so a2_fast's scalar branch
+// computes round(round(a * b) + c), and so does Eigen's pmadd, which without
+// EIGEN_VECTORIZE_FMA is padd(pmul(a, b), c). Reproducing the reference
+// therefore means rounding twice here too. Each lane of mulps and addps is the
+// IEEE single-precision operation the scalar mulss and addss are, under the
+// same MXCSR, so a lane still runs one frame's chain exactly as a2_fast runs
+// it.
+//
+// The header's gate is what keeps that premise true: it closes if AVX or FMA is
+// enabled for the build, because either one changes what the reference computes.
+// -----------------------------------------------------------------------------
+using float32x4_t = __m128;
+using uint32x4_t = __m128;
+
+NAM_A2_PLANAR_INLINE float32x4_t vdupq_n_f32(float v)
+{
+  return _mm_set1_ps(v);
+}
+NAM_A2_PLANAR_INLINE float32x4_t vld1q_f32(const float* p)
+{
+  return _mm_loadu_ps(p);
+}
+NAM_A2_PLANAR_INLINE float32x4_t vld1q_dup_f32(const float* p)
+{
+  return _mm_set1_ps(*p);
+}
+NAM_A2_PLANAR_INLINE void vst1q_f32(float* p, float32x4_t v)
+{
+  _mm_storeu_ps(p, v);
+}
+/// Only lanes 0 to 2 are ever stored: see store() below.
+NAM_A2_PLANAR_INLINE void vst1q_lane_f32(float* p, float32x4_t v, int lane)
+{
+  if (lane == 0)
+    _mm_store_ss(p, v);
+  else if (lane == 1)
+    _mm_store_ss(p, _mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 1, 1, 1)));
+  else
+    _mm_store_ss(p, _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 2, 2)));
+}
+NAM_A2_PLANAR_INLINE float32x4_t vaddq_f32(float32x4_t a, float32x4_t b)
+{
+  return _mm_add_ps(a, b);
+}
+NAM_A2_PLANAR_INLINE float32x4_t vmulq_f32(float32x4_t a, float32x4_t b)
+{
+  return _mm_mul_ps(a, b);
+}
+NAM_A2_PLANAR_INLINE float32x4_t vmulq_n_f32(float32x4_t a, float s)
+{
+  return _mm_mul_ps(a, _mm_set1_ps(s));
+}
+/// acc + a * b, rounded twice. Deliberately not fused: see above.
+NAM_A2_PLANAR_INLINE float32x4_t vfmaq_f32(float32x4_t acc, float32x4_t a, float32x4_t b)
+{
+  return _mm_add_ps(acc, _mm_mul_ps(a, b));
+}
+NAM_A2_PLANAR_INLINE uint32x4_t vcltq_f32(float32x4_t a, float32x4_t b)
+{
+  return _mm_cmplt_ps(a, b);
+}
+/// Bitwise select: `t` where the mask is set, `f` elsewhere.
+NAM_A2_PLANAR_INLINE float32x4_t vbslq_f32(uint32x4_t mask, float32x4_t t, float32x4_t f)
+{
+  return _mm_or_ps(_mm_and_ps(mask, t), _mm_andnot_ps(mask, f));
+}
+    #endif // NAM_A2_PLANAR_X86
+
+/// acc + w * s for the one-frame scalar tail, rounded as vfmaq_f32 rounds it on
+/// the same target: fused on ARM, product then sum on x86-64.
+NAM_A2_PLANAR_INLINE float scalar_fma(float w, float s, float acc)
+{
+    #if defined(NAM_A2_PLANAR_X86)
+  return acc + w * s;
+    #else
+  return __builtin_fmaf(w, s, acc);
+    #endif
+}
+
 /// A run of 4*NV weights, delivered to the multiplier the way the target
 /// prefers. Every index is a template parameter, never a runtime value: on
-/// AArch64 the lane is encoded in the instruction, and on ARMv7 the offset is
-/// folded into the load.
+/// AArch64 the lane is encoded in the instruction, and on ARMv7 and x86-64 the
+/// offset is folded into the load.
+///
+/// "One rounding" below is the ARM count. On x86-64 a product is one rounding
+/// and the sum that follows it is another, in the reference and here alike.
 template <int NV>
 struct LaneWeights
 {
   static constexpr int kFloats = 4 * NV;
 
   const float* p;
-    #if !defined(NAM_A2_PLANAR_A32)
+    #if !defined(NAM_A2_PLANAR_BROADCAST)
   float32x4_t v[NV];
     #endif
 
   NAM_A2_PLANAR_INLINE explicit LaneWeights(const float* q)
   : p(q)
   {
-    #if !defined(NAM_A2_PLANAR_A32)
+    #if !defined(NAM_A2_PLANAR_BROADCAST)
     for (int u = 0; u < NV; u++)
       v[u] = vld1q_f32(q + 4 * u);
     #endif
@@ -140,7 +257,7 @@ struct LaneWeights
   NAM_A2_PLANAR_INLINE float32x4_t dup() const
   {
     static_assert(I >= 0 && I < kFloats, "weight index out of range");
-    #if defined(NAM_A2_PLANAR_A32)
+    #if defined(NAM_A2_PLANAR_BROADCAST)
     return vld1q_dup_f32(p + I);
     #else
     return vdupq_laneq_f32(v[I / 4], I % 4);
@@ -152,7 +269,7 @@ struct LaneWeights
   NAM_A2_PLANAR_INLINE float32x4_t fma(float32x4_t acc, float32x4_t s) const
   {
     static_assert(I >= 0 && I < kFloats, "weight index out of range");
-    #if defined(NAM_A2_PLANAR_A32)
+    #if defined(NAM_A2_PLANAR_BROADCAST)
     return vfmaq_f32(acc, s, vld1q_dup_f32(p + I));
     #else
     return vfmaq_laneq_f32(acc, s, v[I / 4], I % 4);
@@ -166,7 +283,7 @@ struct LaneWeights
   NAM_A2_PLANAR_INLINE float32x4_t mul(float32x4_t s) const
   {
     static_assert(I >= 0 && I < kFloats, "weight index out of range");
-    #if defined(NAM_A2_PLANAR_A32)
+    #if defined(NAM_A2_PLANAR_BROADCAST)
     return vmulq_f32(s, vld1q_dup_f32(p + I));
     #else
     return vmulq_laneq_f32(s, v[I / 4], I % 4);
@@ -191,6 +308,9 @@ struct LaneWeights
 /// *depends* on the compiler contracting a*b+c, which is the whole bit-identity
 /// premise at that width. So contraction stays on and is blocked here, locally,
 /// at exactly the point a2_fast rounds twice.
+///
+/// x86-64 needs no barrier: the gate admits only builds with no FMA instruction
+/// to fold the pair into.
 ///
 /// Compiles to nothing; "w" is the VFP/NEON register constraint on ARM.
 NAM_A2_PLANAR_INLINE float32x4_t round_now(float32x4_t v)
@@ -450,7 +570,18 @@ void RestoreRingFromCache(PlanarRing<C>& ring, const Cache& cache)
 /// this machine has; tile 12 needs 22. The measured spill counts turn over at
 /// exactly that step: 0.48 memory operations per FMA at tile 8, 1.13 at 12.
 /// Tile 8 is the last rung that fits, and it is the peak.
-    #if defined(NAM_A2_PLANAR_A32)
+///
+/// x86-64: the same 16 registers and the same count, and 8 again, though not
+/// for want of a faster rung. Measured on an i5-8500T at 64-frame blocks,
+/// against a2_fast: GCC 13.3 read 1.42x/2.05x/2.09x/2.20x/2.14x over
+/// 4/8/12/16/32, Clang 18.1 1.79x/2.12x/2.15x/1.92x over 4/8/16/32. The ladder
+/// is far flatter past 8 than ARMv7's, and 16 is ahead of 8 on blocks it
+/// divides: by 5% to 6% under GCC, 1% to 3% under Clang, nothing under MSVC
+/// 19.44. On a block it does not divide, the frames left over drop to
+/// four-frame tiles, and on a small block that costs more than was won: 46%,
+/// 13% and 9% slower than 8 under GCC at 8-, 24- and 40-frame blocks. The host
+/// picks the block size, so 8 it is.
+    #if defined(NAM_A2_PLANAR_A32) || defined(NAM_A2_PLANAR_X86)
 constexpr int kLiteTile = 8;
     #else
 constexpr int kLiteTile = 32;
@@ -798,22 +929,23 @@ private:
       // Spelled as fused rather than written `a += w * s` and left to
       // -ffp-contract. Both compile to the same instruction where contraction is
       // on, and this way the tail's exactness is a property of the source
-      // instead of a property of a flag.
-      a[0] = __builtin_fmaf(wk[0], s0, a[0]);
-      a[1] = __builtin_fmaf(wk[1], s0, a[1]);
-      a[2] = __builtin_fmaf(wk[2], s0, a[2]);
-      a[0] = __builtin_fmaf(wk[3], s1, a[0]);
-      a[1] = __builtin_fmaf(wk[4], s1, a[1]);
-      a[2] = __builtin_fmaf(wk[5], s1, a[2]);
-      a[0] = __builtin_fmaf(wk[6], s2, a[0]);
-      a[1] = __builtin_fmaf(wk[7], s2, a[1]);
-      a[2] = __builtin_fmaf(wk[8], s2, a[2]);
+      // instead of a property of a flag. On x86-64 scalar_fma is the unfused
+      // expression instead, which no flag the gate admits can fuse.
+      a[0] = scalar_fma(wk[0], s0, a[0]);
+      a[1] = scalar_fma(wk[1], s0, a[1]);
+      a[2] = scalar_fma(wk[2], s0, a[2]);
+      a[0] = scalar_fma(wk[3], s1, a[0]);
+      a[1] = scalar_fma(wk[4], s1, a[1]);
+      a[2] = scalar_fma(wk[5], s1, a[2]);
+      a[0] = scalar_fma(wk[6], s2, a[0]);
+      a[1] = scalar_fma(wk[7], s2, a[1]);
+      a[2] = scalar_fma(wk[8], s2, a[2]);
     }
 
     const float cf = _cond[f];
     for (int c = 0; c < C; c++)
     {
-      a[c] = __builtin_fmaf(P.mixin_w[c], cf, a[c]);
+      a[c] = scalar_fma(P.mixin_w[c], cf, a[c]);
       a[c] = (a[c] < 0.0f) ? a[c] * kLeakySlope : a[c];
       if constexpr (StoreHead)
         hs[c][f] = 0.0f + a[c];
@@ -826,9 +958,9 @@ private:
       for (int c = 0; c < C; c++)
       {
         float o = P.l1x1_b[c];
-        o = __builtin_fmaf(P.l1x1_w[0 + c], a[0], o);
-        o = __builtin_fmaf(P.l1x1_w[3 + c], a[1], o);
-        o = __builtin_fmaf(P.l1x1_w[6 + c], a[2], o);
+        o = scalar_fma(P.l1x1_w[0 + c], a[0], o);
+        o = scalar_fma(P.l1x1_w[3 + c], a[1], o);
+        o = scalar_fma(P.l1x1_w[6 + c], a[2], o);
         d[c][f] = h[c][tapb[K - 1] + f] + o;
       }
     }
@@ -940,7 +1072,21 @@ private:
 /// and already spends 1.96 memory operations per FMA. It does not fit by a
 /// factor of two and still wins, so what is being measured past that point is
 /// how gracefully the spilling degrades, which no register count predicts.
+///
+/// x86-64 takes 4, and here the compilers disagree. Milliseconds for the
+/// reference render at 64-frame blocks on an i5-8500T, over 4/8/16: GCC 13.3
+/// 755/742/789, Clang 18.1 731/903/941. GCC is indifferent between 4 and 8;
+/// Clang is a fifth slower at 8. At 4 the two accumulator sets are sixteen
+/// registers between them -- still more than the machine has once an input and
+/// a weight are loaded, but the narrowest this kernel goes, and so the width
+/// that leaves a compiler the least spill traffic to schedule well or badly.
+/// MSVC 19.44 sides with Clang, on thinner evidence: 1023 ms at 8, and 939 ms
+/// at 4 with the four head chains below, which are part of that difference.
+    #if defined(NAM_A2_PLANAR_X86)
+constexpr int kFullTile = 4;
+    #else
 constexpr int kFullTile = 8;
+    #endif
 constexpr int kFullVecs = kFullTile / 4;
 
 /// Independent head chains. The head is a 128-deep serial FMA chain per frame,
@@ -951,8 +1097,14 @@ constexpr int kFullVecs = kFullTile / 4;
 /// "Costs nothing in registers" is an AArch64 statement. Eight chains is eight
 /// live accumulators plus the two weight vectors, which on ARMv7 is ten of
 /// sixteen before a single input is loaded, and the sweep there chose one chain.
+///
+/// x86-64 runs four. The gain over one chain is small -- 2% to 5% of the whole
+/// kernel, on GCC 13.3 and Clang 18.1 alike, at 32- and 256-frame blocks -- but
+/// it had the same sign in every pairing measured, and eight was no better.
     #if defined(NAM_A2_PLANAR_A32)
 constexpr int kFullHeadVecs = 1;
+    #elif defined(NAM_A2_PLANAR_X86)
+constexpr int kFullHeadVecs = 4;
     #else
 constexpr int kFullHeadVecs = 8;
     #endif
@@ -1163,9 +1315,9 @@ private:
       const int base = tapb[k] + f0;
       float32x4_t t[C][NVEC];
 
-    #if defined(NAM_A2_PLANAR_A32)
-      // ARMv7: plain loops over j and i, and the weight broadcast from memory
-      // at the point of use.
+    #if defined(NAM_A2_PLANAR_BROADCAST)
+      // ARMv7 and x86-64: plain loops over j and i, and the weight broadcast
+      // from memory at the point of use. The figures below are ARMv7's.
       //
       // This is the same arithmetic in the same order as the AArch64 form
       // below, written the way a 16-register machine wants it, and the

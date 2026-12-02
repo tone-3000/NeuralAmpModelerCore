@@ -1,4 +1,4 @@
-// Head-to-head for the planar NEON A2 kernels against the reference A2 fast
+// Head-to-head for the planar A2 kernels against the reference A2 fast
 // path: same model, same weights, same input, same process, in one binary.
 //
 // It checks before it times. Every run first renders the whole signal through
@@ -304,7 +304,7 @@ bool bench_model(const LoadedModel& m, const Options& o)
   std::cout << "                   mean/pass   fastest   slowest   x real time\n";
   std::cout << "   a2_fast         " << std::setw(8) << r.mean << " ms " << std::setw(9) << r.fastest << " "
             << std::setw(9) << r.slowest << "   " << std::setw(8) << (audio_ms / r.mean) << "\n";
-  std::cout << "   planar NEON     " << std::setw(8) << p.mean << " ms " << std::setw(9) << p.fastest << " "
+  std::cout << "   planar          " << std::setw(8) << p.mean << " ms " << std::setw(9) << p.fastest << " "
             << std::setw(9) << p.slowest << "   " << std::setw(8) << (audio_ms / p.mean) << "\n";
   std::cout << std::setprecision(3) << "   speedup: " << (r.mean / p.mean) << "x on the mean, "
             << (r.fastest / p.fastest) << "x on the fastest pass\n";
@@ -343,8 +343,9 @@ int main(int argc, char** argv)
 int main()
 {
   // Not an error: there is simply no planar kernel in this build to compare
-  // against, either because NAM_ENABLE_A2_FAST is off, because the target is
-  // not AArch64, or because NAM_DISABLE_A2_PLANAR was set.
+  // against, either because NAM_ENABLE_A2_FAST is off, because the target or
+  // its flags are outside a2_planar.h's gate, or because NAM_DISABLE_A2_PLANAR
+  // was set.
   std::cout << "bench_a2_planar: this build has no planar A2 kernel; nothing to measure.\n";
   return 0;
 }

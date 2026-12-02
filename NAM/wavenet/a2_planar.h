@@ -1,6 +1,7 @@
 #pragma once
 
-// Planar NEON kernels for the A2 fast path (AArch64 and ARMv7).
+// Planar kernels for the A2 fast path: NEON on AArch64 and ARMv7, SSE2 on
+// x86-64.
 //
 // These are drop-in replacements for A2FastModel<3> and A2FastModel<8> that
 // produce **bit-identical** output: not "within a tolerance", not "below the
@@ -8,7 +9,7 @@
 //
 // The idea in one line: a2_fast keeps the channels of a frame adjacent in
 // memory and vectorises across channels; these kernels keep each channel in its
-// own plane and vectorise across *frames*, so one NEON lane runs a2_fast's
+// own plane and vectorise across *frames*, so one SIMD lane runs a2_fast's
 // per-frame scalar reduction verbatim. Nothing is reassociated, which is what
 // makes the bit-identity claim hold rather than being a lucky accident.
 //
@@ -16,19 +17,21 @@
 // Where this is active, and where it is not
 //
 // NAM_A2_PLANAR is defined only when the A2 fast path is being built for an ARM
-// target that has fused multiply-add. On every other target -- x86 above all --
-// this header declares nothing, a2_planar.cpp compiles to an object with no
-// symbols, the call site in a2_fast.cpp is preprocessed away, and the A2 path is
-// byte for byte the code that is there today. There is nothing to regress.
+// target that has fused multiply-add, or for x86-64 at its SSE2 baseline
+// (Windows and Linux; see the x86-64 section for what else it requires). On
+// every other target or flag set this header declares nothing, a2_planar.cpp
+// compiles to an object with no symbols, the call site in a2_fast.cpp is
+// preprocessed away, and the A2 path is byte for byte the code that is there
+// today. There is nothing to regress.
 //
 // The gate was __APPLE__ && __aarch64__ at first, because Apple Silicon was the
 // only place these had been built and measured. It has since been widened
-// twice, each time on evidence rather than optimism.
+// three times, each time on evidence rather than optimism.
 //
 // -----------------------------------------------------------------------------
 // At a glance
 //
-// The promoted kernel is a2_planar in every case: one engine, four
+// The promoted kernel is a2_planar in every case: one engine, six
 // configurations. What varies is the tile width, how a weight reaches the
 // multiplier, and -- at C=8 -- the shape of the conv loop.
 //
@@ -38,11 +41,14 @@
 //   AArch64    A2-Full       8     8  by-lane    fold over lambdas
 //   ARMv7      A2-Lite       3     8  broadcast  --
 //   ARMv7      A2-Full       8     8  broadcast  plain loop nest
+//   x86-64     A2-Lite       3     8  broadcast  --
+//   x86-64     A2-Full       8     4  broadcast  plain loop nest
 //
 // "by-lane" is vfmaq_laneq_f32, which encodes the lane in the instruction;
 // "broadcast" is vld1q_dup_f32 at the point of use, because ARMv7 has no
-// by-element FMA at all. Both sections below say why the remaining two columns
-// differ, and neither difference was inherited -- each was measured on the part.
+// by-element FMA at all, and x86-64 at this baseline has no FMA of any kind.
+// The sections below say why the remaining two columns differ, and no
+// difference was inherited -- each was measured on the part.
 //
 // The speed, all of it bit-identical to a2_fast over a full render:
 //
@@ -54,6 +60,15 @@
 //   Cortex-A76 (Pi 500)   A2-Full       8       2.40x  block 32
 //   Cortex-A17 (RK3288)   A2-Lite       3       1.47x  block 32, 1416 MHz
 //   Cortex-A17 (RK3288)   A2-Full       8       1.42x  block 32, 1416 MHz
+//   Core i5-8500T         A2-Lite       3       3.33x  block 32, MSVC 19.44
+//   Core i5-8500T         A2-Full       8       1.59x  block 32, MSVC 19.44
+//   Core i5-8500T         A2-Lite       3       2.13x  block 32, GCC 13.3
+//   Core i5-8500T         A2-Full       8       1.67x  block 32, GCC 13.3
+//   Core i5-8500T         A2-Lite       3       2.16x  block 32, Clang 18.1
+//   Core i5-8500T         A2-Full       8       1.99x  block 32, Clang 18.1
+//
+// The x86-64 rows name the compiler because there the compiler moves the
+// figure as much as a change of part would. See the x86-64 section below.
 //
 // The M2 rows are carried from the Apple Silicon campaign these kernels came
 // out of, and have not been re-measured since; every other row is a direct
@@ -135,6 +150,67 @@
 //      unaffected; only the speed is.
 //
 // -----------------------------------------------------------------------------
+// x86-64, where the kernels are the same and the arithmetic is not
+//
+// On ARM the reference fuses every multiply-add, so the kernels do. On x86-64
+// built at its SSE2 baseline -- which is what a plugin that has to run on every
+// 64-bit machine is built at -- there is no FMA instruction to contract into.
+// a2_fast's scalar branch computes round(round(a * b) + c), and Eigen's pmadd
+// without EIGEN_VECTORIZE_FMA is padd(pmul(a, b), c), on four-wide packets as
+// under NEON. So the order of operations to reproduce is the one the kernels
+// already reproduce; only the rounding of each step differs, and it differs in
+// the reference too.
+//
+// That is the whole port. a2_planar.cpp defines the eleven NEON operations the
+// kernels are written in on top of SSE2, under their own names, with one
+// deliberate exception: vfmaq_f32 becomes a multiply and then an add. No loop
+// is duplicated, and the ARM kernels are untouched: GCC and Clang emit the same
+// instructions for this file on AArch64 and ARMv7 as they did before it.
+//
+//   * Measured on a Core i5-8500T under MSVC 19.44 (Windows 11), and under GCC
+//     13.3 and Clang 18.1 (Ubuntu 24.04). Both submodels of three models
+//     bit-identical to a2_fast under all three compilers, max|diff| exactly
+//     zero: over a 523,200-frame render at 32-, 64- and 256-frame blocks, and
+//     over shorter ones at block sizes down to a single frame.
+//
+//   * A2-Lite 3.3x-3.4x under MSVC and 2.1x-2.2x under GCC and Clang; A2-Full
+//     1.4x-1.6x under MSVC, 1.5x-1.7x under GCC, 1.8x-2.0x under Clang, across
+//     those three block sizes. Under every compiler A2-Full gains most at small
+//     blocks, because that is where the reference is slowest. The A2-Lite
+//     figure under MSVC is large because the reference it is measured against
+//     is slow there, not because the kernel is fast: the kernel's own time is
+//     within a few percent of GCC's.
+//
+// Each term of the gate is there because without it the reference computes
+// something else, and the kernels would be bit-identical to code that is no
+// longer running:
+//
+//   * **No AVX, no FMA** (__AVX__, __FMA__). With FMA available the compiler
+//     may contract a2_fast's scalar chain and Eigen fuses its pmadd, so
+//     a2_fast's own output changes; with AVX Eigen moves to eight-wide packets,
+//     whose product paths were not checked against this order. This is also
+//     why there is no AVX2 kernel here: an eight-lane version of this
+//     arithmetic would be exact only against a reference built without AVX,
+//     which means selecting it at run time, and that is a different piece of
+//     work from this one.
+//   * **No fast-math** (__FAST_MATH__, _M_FP_FAST), which licenses the compiler
+//     to reassociate the reference.
+//   * **Eigen vectorising** (no EIGEN_DONT_VECTORIZE), because the scalar
+//     product paths were not checked.
+//   * **Not ARM64EC**, which defines _M_X64 and is not x86-64.
+//   * **Not macOS** (__APPLE__). Nothing is known to be wrong there. It is the
+//     one x86-64 toolchain this was never built with, and this gate has only
+//     ever been widened on a measurement; an Intel Mac build is as it was.
+//
+// There is no flush-to-zero caveat of the ARMv7 kind. MXCSR's FTZ and DAZ bits
+// govern scalar and packed SSE alike, so the kernel and the reference move
+// together whatever the host has set.
+//
+// What was not measured: any AMD part, and MSVC across the tile ladders --
+// those in a2_planar.cpp are GCC's and Clang's, with MSVC timed at each width
+// chosen and at one neighbour of it.
+//
+// -----------------------------------------------------------------------------
 // What is per-architecture here, and why none of it was inherited
 //
 // Two things vary by target, and neither changes the output -- only the speed.
@@ -180,6 +256,15 @@
       /// 32-bit ARM: 16 Q registers, no by-element FMA, narrower NEON datapath.
       /// Selects the ARMv7 weight delivery and tile widths in a2_planar.cpp.
       #define NAM_A2_PLANAR_A32 1
+    #elif (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))) && !defined(__APPLE__)                    \
+      && !defined(__AVX__) && !defined(__FMA__) && !defined(__FAST_MATH__) && !defined(_M_FP_FAST)                     \
+      && !defined(EIGEN_DONT_VECTORIZE)
+      #define NAM_A2_PLANAR 1
+      /// x86-64 at its SSE2 baseline: 16 XMM registers, and no fused
+      /// multiply-add -- so the reference rounds every product and every sum
+      /// separately, and these kernels do the same. The x86-64 section above
+      /// says why each term of this condition is there.
+      #define NAM_A2_PLANAR_X86 1
     #endif
   #endif
 
@@ -197,7 +282,7 @@ namespace wavenet
 namespace a2_fast
 {
 
-/// \brief Build the planar NEON model for an A2 submodel.
+/// \brief Build the planar model for an A2 submodel.
 /// \param channels 3 (A2-Lite) or 8 (A2-Full); anything else yields nullptr.
 /// \param weights The A2 weight stream, consumed in A2FastModel's order.
 /// \param expected_sample_rate Passed through to DSP.
