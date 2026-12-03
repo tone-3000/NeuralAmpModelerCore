@@ -215,17 +215,6 @@ NAM_A2_PLANAR_INLINE float32x4_t vbslq_f32(uint32x4_t mask, float32x4_t t, float
 }
     #endif // NAM_A2_PLANAR_X86
 
-/// acc + w * s for the one-frame scalar tail, rounded as vfmaq_f32 rounds it on
-/// the same target: fused on ARM, product then sum on x86-64.
-NAM_A2_PLANAR_INLINE float scalar_fma(float w, float s, float acc)
-{
-    #if defined(NAM_A2_PLANAR_X86)
-  return acc + w * s;
-    #else
-  return __builtin_fmaf(w, s, acc);
-    #endif
-}
-
 /// A run of 4*NV weights, delivered to the multiplier the way the target
 /// prefers. Every index is a template parameter, never a runtime value: on
 /// AArch64 the lane is encoded in the instruction, and on ARMv7 and x86-64 the
@@ -789,7 +778,11 @@ private:
     else if (N - f == 2)
       tile<K, 1, StoreHead, DoL1x1, 2>(P, h, tapb, f, d, hs);
     else if (N - f == 1)
+    #if defined(NAM_A2_PLANAR_X86)
+      frame_x86<K, StoreHead, DoL1x1>(P, h, tapb, f, d, hs);
+    #else
       frame_scalar<K, StoreHead, DoL1x1>(P, h, tapb, f, d, hs);
+    #endif
 
     if (next != nullptr)
       next->commit(N);
@@ -913,6 +906,7 @@ private:
     }
   }
 
+    #if !defined(NAM_A2_PLANAR_X86)
   /// The last frame of a block that is one over a multiple of four. Same
   /// operation order as the vector path.
   template <int K, bool StoreHead, bool DoL1x1>
@@ -929,23 +923,22 @@ private:
       // Spelled as fused rather than written `a += w * s` and left to
       // -ffp-contract. Both compile to the same instruction where contraction is
       // on, and this way the tail's exactness is a property of the source
-      // instead of a property of a flag. On x86-64 scalar_fma is the unfused
-      // expression instead, which no flag the gate admits can fuse.
-      a[0] = scalar_fma(wk[0], s0, a[0]);
-      a[1] = scalar_fma(wk[1], s0, a[1]);
-      a[2] = scalar_fma(wk[2], s0, a[2]);
-      a[0] = scalar_fma(wk[3], s1, a[0]);
-      a[1] = scalar_fma(wk[4], s1, a[1]);
-      a[2] = scalar_fma(wk[5], s1, a[2]);
-      a[0] = scalar_fma(wk[6], s2, a[0]);
-      a[1] = scalar_fma(wk[7], s2, a[1]);
-      a[2] = scalar_fma(wk[8], s2, a[2]);
+      // instead of a property of a flag.
+      a[0] = __builtin_fmaf(wk[0], s0, a[0]);
+      a[1] = __builtin_fmaf(wk[1], s0, a[1]);
+      a[2] = __builtin_fmaf(wk[2], s0, a[2]);
+      a[0] = __builtin_fmaf(wk[3], s1, a[0]);
+      a[1] = __builtin_fmaf(wk[4], s1, a[1]);
+      a[2] = __builtin_fmaf(wk[5], s1, a[2]);
+      a[0] = __builtin_fmaf(wk[6], s2, a[0]);
+      a[1] = __builtin_fmaf(wk[7], s2, a[1]);
+      a[2] = __builtin_fmaf(wk[8], s2, a[2]);
     }
 
     const float cf = _cond[f];
     for (int c = 0; c < C; c++)
     {
-      a[c] = scalar_fma(P.mixin_w[c], cf, a[c]);
+      a[c] = __builtin_fmaf(P.mixin_w[c], cf, a[c]);
       a[c] = (a[c] < 0.0f) ? a[c] * kLeakySlope : a[c];
       if constexpr (StoreHead)
         hs[c][f] = 0.0f + a[c];
@@ -958,13 +951,63 @@ private:
       for (int c = 0; c < C; c++)
       {
         float o = P.l1x1_b[c];
-        o = scalar_fma(P.l1x1_w[0 + c], a[0], o);
-        o = scalar_fma(P.l1x1_w[3 + c], a[1], o);
-        o = scalar_fma(P.l1x1_w[6 + c], a[2], o);
+        o = __builtin_fmaf(P.l1x1_w[0 + c], a[0], o);
+        o = __builtin_fmaf(P.l1x1_w[3 + c], a[1], o);
+        o = __builtin_fmaf(P.l1x1_w[6 + c], a[2], o);
         d[c][f] = h[c][tapb[K - 1] + f] + o;
       }
     }
   }
+    #else
+  /// The same frame on x86-64, with the three output channels in the lanes of
+  /// one vector. Lane i runs output channel i's chain in the same order; the
+  /// fourth lane computes on pad and is never stored.
+  ///
+  /// The scalar form lost to a2_fast here at one-frame blocks: 0.80x under
+  /// Apple clang 17 and 0.62x under MSVC 19.44. This reads 1.92x and 1.75x, and
+  /// 1.73x under GCC 13.3, where the scalar form managed 1.10x.
+  template <int K, bool StoreHead, bool DoL1x1>
+  NAM_A2_PLANAR_INLINE void frame_x86(const LiteLayer& P, const float* const* h, const int (&tapb)[K], int f,
+                                      float* const* d, float* const* hs)
+  {
+    float32x4_t a = vld1q_f32(P.conv_b.data());
+    const float* cw = P.conv_w.data();
+    for (int k = 0; k < K; k++)
+    {
+      // Nine weights then three pad: the three for input j start at j * 3.
+      const float* wk = cw + static_cast<size_t>(k) * 12;
+      const int b = tapb[k] + f;
+      a = vfmaq_f32(a, vld1q_f32(wk), vld1q_dup_f32(h[0] + b));
+      a = vfmaq_f32(a, vld1q_f32(wk + 3), vld1q_dup_f32(h[1] + b));
+      a = vfmaq_f32(a, vld1q_f32(wk + 6), vld1q_dup_f32(h[2] + b));
+    }
+
+    a = vfmaq_f32(a, vld1q_f32(P.mixin_w.data()), vld1q_dup_f32(_cond.data() + f));
+    a = vbslq_f32(vcltq_f32(a, vdupq_n_f32(0.0f)), vmulq_f32(a, vdupq_n_f32(kLeakySlope)), a);
+
+    float t[4];
+    vst1q_f32(t, a);
+    for (int c = 0; c < C; c++)
+    {
+      if constexpr (StoreHead)
+        hs[c][f] = 0.0f + t[c];
+      else
+        hs[c][f] = hs[c][f] + t[c];
+    }
+
+    if constexpr (DoL1x1)
+    {
+      const float* lw = P.l1x1_w.data();
+      float32x4_t o = vld1q_f32(P.l1x1_b.data());
+      o = vfmaq_f32(o, vld1q_f32(lw), vdupq_n_f32(t[0]));
+      o = vfmaq_f32(o, vld1q_f32(lw + 3), vdupq_n_f32(t[1]));
+      o = vfmaq_f32(o, vld1q_f32(lw + 6), vdupq_n_f32(t[2]));
+      vst1q_f32(t, o);
+      for (int c = 0; c < C; c++)
+        d[c][f] = h[c][tapb[K - 1] + f] + t[c];
+    }
+  }
+    #endif
 
   /// Head rechannel: K=16, dilation 1, three channels down to one, plus bias and
   /// scale. In planar layout this is 48 vector FMAs per four frames where
@@ -1281,6 +1324,14 @@ private:
       tile<K, kFullVecs, StoreHead, DoL1x1>(L, lt, h, tapb, f, d, hs);
     for (; f + 4 <= N; f += 4)
       tile<K, 1, StoreHead, DoL1x1>(L, lt, h, tapb, f, d, hs);
+    #if defined(NAM_A2_PLANAR_X86)
+    // What is left of a block that is not a multiple of four, one frame at a
+    // time. Two frames through the four-frame kernel read 0.81x against
+    // a2_fast at two-frame blocks under GCC 13.3, and 1.50x this way. Three
+    // frames gain less, and gain under every compiler measured.
+    for (; f < N; f++)
+      frame<K, StoreHead, DoL1x1>(L, h, tapb, f, d, hs);
+    #else
     // What is left of a block that is not a multiple of four: two or three
     // frames go through the four-frame kernel, which costs less than running
     // them one at a time.
@@ -1290,6 +1341,7 @@ private:
       tile<K, 1, StoreHead, DoL1x1, 2>(L, lt, h, tapb, f, d, hs);
     else if (N - f == 1)
       frame<K, StoreHead, DoL1x1>(L, h, tapb, f, d, hs);
+    #endif
 
     if (next != nullptr)
       next->commit(N);
