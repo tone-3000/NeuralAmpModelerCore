@@ -17,16 +17,15 @@
 // Where this is active, and where it is not
 //
 // NAM_A2_PLANAR is defined only when the A2 fast path is being built for an ARM
-// target that has fused multiply-add, or for x86-64 at its SSE2 baseline
-// (Windows and Linux; see the x86-64 section for what else it requires). On
-// every other target or flag set this header declares nothing, a2_planar.cpp
-// compiles to an object with no symbols, the call site in a2_fast.cpp is
-// preprocessed away, and the A2 path is byte for byte the code that is there
-// today. There is nothing to regress.
+// target that has fused multiply-add, or for x86-64 at its SSE2 baseline (see
+// the x86-64 section for what else it requires). On every other target or flag
+// set this header declares nothing, a2_planar.cpp compiles to an object with no
+// symbols, the call site in a2_fast.cpp is preprocessed away, and the A2 path
+// is byte for byte the code that is there today. There is nothing to regress.
 //
 // The gate was __APPLE__ && __aarch64__ at first, because Apple Silicon was the
 // only place these had been built and measured. It has since been widened
-// three times, each time on evidence rather than optimism.
+// four times, each time on evidence rather than optimism.
 //
 // -----------------------------------------------------------------------------
 // At a glance
@@ -66,13 +65,17 @@
 //   Core i5-8500T         A2-Full       8       1.67x  block 32, GCC 13.3
 //   Core i5-8500T         A2-Lite       3       2.16x  block 32, Clang 18.1
 //   Core i5-8500T         A2-Full       8       1.99x  block 32, Clang 18.1
+//   Core i7-8700B         A2-Lite       3       2.02x  block 32, Apple clang 17
+//   Core i7-8700B         A2-Full       8       1.46x  block 32, Apple clang 17
 //
 // The x86-64 rows name the compiler because there the compiler moves the
 // figure as much as a change of part would. See the x86-64 section below.
 //
 // The M2 rows are carried from the Apple Silicon campaign these kernels came
 // out of, and have not been re-measured since; every other row is a direct
-// measurement of the code as it stands. The A76 rows are at a 32-frame block,
+// measurement of the code as it stands. The i7-8700B rows are bench_a2_planar
+// on a hosted Mac, two seconds of audio a pass and bit-identical over them
+// rather than over the full render. The A76 rows are at a 32-frame block,
 // which is why they do not match the 2.13x/2.94x quoted just below -- same
 // code, different block size, not a discrepancy.
 //
@@ -181,6 +184,18 @@
 //     is slow there, not because the kernel is fast: the kernel's own time is
 //     within a few percent of GCC's.
 //
+//   * Measured again on a Core i7-8700B under Apple clang 17 (macOS 15), which
+//     is what opened the gate on macOS: A2-Lite 2.0x-2.1x and A2-Full 1.3x-1.5x
+//     across the same three block sizes.
+//
+//   * Small and odd blocks, 29 sizes from 1 to 1024 frames, under Apple clang
+//     17 (i7-8700B), GCC 13.3 (Xeon 6975P-C) and MSVC 19.44 (EPYC 9V74):
+//     bit-identical at every size and none slower than a2_fast. A2-Lite gains
+//     least at two-frame blocks -- 1.40x, 1.37x and 1.62x in that order -- and
+//     A2-Full at the largest, 1.27x, 1.31x and 1.23x. What is left of a block
+//     that is not a multiple of four takes its own path on x86-64 to get
+//     there; see a2_planar.cpp.
+//
 // Each term of the gate is there because without it the reference computes
 // something else, and the kernels would be bit-identical to code that is no
 // longer running:
@@ -198,17 +213,15 @@
 //   * **Eigen vectorising** (no EIGEN_DONT_VECTORIZE), because the scalar
 //     product paths were not checked.
 //   * **Not ARM64EC**, which defines _M_X64 and is not x86-64.
-//   * **Not macOS** (__APPLE__). Nothing is known to be wrong there. It is the
-//     one x86-64 toolchain this was never built with, and this gate has only
-//     ever been widened on a measurement; an Intel Mac build is as it was.
 //
 // There is no flush-to-zero caveat of the ARMv7 kind. MXCSR's FTZ and DAZ bits
 // govern scalar and packed SSE alike, so the kernel and the reference move
 // together whatever the host has set.
 //
-// What was not measured: any AMD part, and MSVC across the tile ladders --
-// those in a2_planar.cpp are GCC's and Clang's, with MSVC timed at each width
-// chosen and at one neighbour of it.
+// What was not measured: the tile ladders anywhere but the i5-8500T. Those in
+// a2_planar.cpp are GCC's and Clang's there, with MSVC timed at each width
+// chosen and at one neighbour of it; Apple clang and the AMD part ran the
+// widths as chosen.
 //
 // -----------------------------------------------------------------------------
 // What is per-architecture here, and why none of it was inherited
@@ -256,7 +269,7 @@
       /// 32-bit ARM: 16 Q registers, no by-element FMA, narrower NEON datapath.
       /// Selects the ARMv7 weight delivery and tile widths in a2_planar.cpp.
       #define NAM_A2_PLANAR_A32 1
-    #elif (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))) && !defined(__APPLE__)                    \
+    #elif (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)))                                           \
       && !defined(__AVX__) && !defined(__FMA__) && !defined(__FAST_MATH__) && !defined(_M_FP_FAST)                     \
       && !defined(EIGEN_DONT_VECTORIZE)
       #define NAM_A2_PLANAR 1
