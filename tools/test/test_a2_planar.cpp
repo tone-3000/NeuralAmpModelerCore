@@ -174,17 +174,30 @@ void check_channels(int channels)
 
   // Block sizes chosen to hit each path: below one vector, not a multiple of
   // four, exactly one vector, between one vector and one tile, the tile widths
-  // themselves (4, 8 or 32, by target and model), and well past them.
-  for (const int block_size : {1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 31, 32, 33, 34, 64, 65, 128, 512})
+  // themselves (4, 8 or 32, by target and model), and well past them. On
+  // x86-64 the eight-lane kernels take a block in runs of 32, 16 and 8 frames
+  // and hand what is left to the four-lane ones, so the sizes from 9 to 63
+  // are there to reach every combination of those.
+  for (const int block_size : {1,  2,  3,  4,  5,  6,  7,  8,  9,  12, 15, 16, 17,  23,  24,
+                               25, 31, 32, 33, 34, 40, 47, 48, 56, 63, 64, 65, 100, 128, 512})
   {
     auto reference = nam::wavenet::a2_fast::create_a2_fast_reference_model(channels, weights, 48000.0);
-    auto planar = nam::wavenet::a2_fast::create_a2_planar_model(channels, weights, 48000.0);
-    assert(planar != nullptr);
-    assert(reference->GetPrewarmSamples() == planar->GetPrewarmSamples());
-
     const auto out_reference = run_dsp(*reference, input, block_size);
-    const auto out_planar = run_dsp(*planar, input, block_size);
-    assert_bit_identical(out_reference, out_planar, channels, block_size);
+
+    // Where the processor runs the eight-lane kernels, the four-lane ones are
+    // what every other x86-64 machine runs, so both are held to the reference.
+    // Elsewhere there is one model to check, and the second pass is skipped.
+    for (const bool allow_wide : {true, false})
+    {
+      if (!allow_wide && !nam::wavenet::a2_fast::a2_planar_runs_wide())
+        continue;
+      auto planar = nam::wavenet::a2_fast::create_a2_planar_model(channels, weights, 48000.0, allow_wide);
+      assert(planar != nullptr);
+      assert(reference->GetPrewarmSamples() == planar->GetPrewarmSamples());
+
+      const auto out_planar = run_dsp(*planar, input, block_size);
+      assert_bit_identical(out_reference, out_planar, channels, block_size);
+    }
   }
 }
 

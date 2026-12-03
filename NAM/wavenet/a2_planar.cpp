@@ -17,7 +17,12 @@
     #include <vector>
 
     #if defined(NAM_A2_PLANAR_X86)
-      #include <emmintrin.h>
+      #include <immintrin.h>
+      #if defined(__GNUC__) || defined(__clang__)
+        #include <cpuid.h>
+      #else
+        #include <intrin.h>
+      #endif
     #else
       #include <arm_neon.h>
     #endif
@@ -212,6 +217,179 @@ NAM_A2_PLANAR_INLINE uint32x4_t vcltq_f32(float32x4_t a, float32x4_t b)
 NAM_A2_PLANAR_INLINE float32x4_t vbslq_f32(uint32x4_t mask, float32x4_t t, float32x4_t f)
 {
   return _mm_or_ps(_mm_and_ps(mask, t), _mm_andnot_ps(mask, f));
+}
+
+// -----------------------------------------------------------------------------
+// x86-64, eight lanes
+//
+// The same per-lane chains on 256-bit registers: eight frames of one channel
+// to a register instead of four. Still a multiply and then an add, never
+// fused, so each lane computes what an SSE2 lane computes.
+//
+// The build stays at its SSE2 baseline -- the header's gate still requires
+// that, because it is what fixes the reference's arithmetic. Only the
+// functions marked NAM_A2_PLANAR_AVX are compiled for AVX, and they are
+// reached only after the processor has said it has it, and only for a block
+// of eight frames or more: each call ends in a vzeroupper, which is not worth
+// paying for nothing. They take every whole run of eight frames from the
+// front of a block and the four-lane code takes what is left, so a model that
+// may run them and one that may not differ in speed and in nothing else.
+// -----------------------------------------------------------------------------
+      #if defined(_MSC_VER) && !defined(__clang__)
+        // MSVC compiles AVX intrinsics in any translation unit.
+        #define NAM_A2_PLANAR_AVX
+        #define NAM_A2_PLANAR_AVX_INLINE __forceinline
+      #else
+        #define NAM_A2_PLANAR_AVX __attribute__((target("avx")))
+        #define NAM_A2_PLANAR_AVX_INLINE inline __attribute__((always_inline, target("avx")))
+      #endif
+
+// GCC 13 unrolls the short constant-trip loops of these kernels completely and
+// then loads every broadcast weight of the unrolled body before the first
+// product, which is more registers than there are; the weights go to the stack
+// and come back. Kept as loops, a pass holds only the weights it is using.
+      #if defined(__GNUC__) && !defined(__clang__)
+        #define NAM_A2_PLANAR_KEEP_LOOP _Pragma("GCC unroll 1")
+      #else
+        #define NAM_A2_PLANAR_KEEP_LOOP
+      #endif
+
+/// acc + a * b, rounded twice, eight lanes.
+NAM_A2_PLANAR_AVX_INLINE __m256 madd8(__m256 acc, __m256 a, __m256 b)
+{
+  return _mm256_add_ps(acc, _mm256_mul_ps(a, b));
+}
+/// LeakyReLU: the same compare and select as the four-lane form.
+NAM_A2_PLANAR_AVX_INLINE __m256 leaky8(__m256 a, __m256 zero, __m256 slope)
+{
+  return _mm256_blendv_ps(a, _mm256_mul_ps(a, slope), _mm256_cmp_ps(a, zero, _CMP_LT_OS));
+}
+
+/// CPUID leaf `leaf`, subleaf 0, into eax/ebx/ecx/edx. False if the processor
+/// has no such leaf.
+bool cpuid(unsigned leaf, unsigned (&r)[4])
+{
+      #if defined(__GNUC__) || defined(__clang__)
+  return __get_cpuid_count(leaf, 0, &r[0], &r[1], &r[2], &r[3]) != 0;
+      #else
+  int v[4];
+  __cpuid(v, 0);
+  if (static_cast<unsigned>(v[0]) < leaf)
+    return false;
+  __cpuidex(v, static_cast<int>(leaf), 0);
+  for (int i = 0; i < 4; i++)
+    r[i] = static_cast<unsigned>(v[i]);
+  return true;
+      #endif
+}
+
+/// Whether this processor should run the eight-lane kernels.
+///
+/// They need AVX and an operating system that saves the upper halves of the
+/// registers, and nothing else: every instruction in them is an AVX one. The
+/// test is for AVX2 all the same, as the nearest thing CPUID has to "256-bit
+/// arithmetic is worth using here". The AVX parts without AVX2 are Sandy
+/// Bridge and Ivy Bridge, and AMD's Bulldozer line and Jaguar; the AMD ones
+/// run a 256-bit operation as two 128-bit halves and so have nothing to gain,
+/// and none of them has been measured.
+bool cpu_runs_wide()
+{
+  unsigned r[4] = {0, 0, 0, 0};
+  if (!cpuid(1, r))
+    return false;
+  const unsigned need = (1u << 27) | (1u << 28); // ECX: OSXSAVE, AVX
+  if ((r[2] & need) != need)
+    return false;
+      #if defined(__GNUC__) || defined(__clang__)
+  unsigned lo = 0, hi = 0;
+  __asm__ volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(lo), "=d"(hi) : "c"(0)); // xgetbv
+      #else
+  const unsigned lo = static_cast<unsigned>(_xgetbv(0));
+      #endif
+  if ((lo & 6u) != 6u) // XCR0: XMM and YMM state both enabled
+    return false;
+  if (!cpuid(7, r))
+    return false;
+  return (r[1] & (1u << 5)) != 0; // EBX: AVX2
+}
+
+/// The head at eight lanes, for either model: every whole group of eight
+/// frames in the block. Returns how many frames it covered; the four-lane head
+/// takes the rest.
+///
+/// One chain per vector, bias first, then per tap the channels in increasing
+/// order: what head_forward() runs per four frames. The chain is 16 x C adds
+/// long and each waits on the one before, so four run side by side where the
+/// block has 32 frames to give them, and two where it has 16.
+///
+/// `hw` holds a tap's C weights every `wstride` floats.
+template <int C>
+NAM_A2_PLANAR_AVX int head_wide(const float* const* p, const int* hb, const float* hw, int wstride, const float* head_b,
+                                const float* head_scale, float* out, int N)
+{
+  const __m256 bias = _mm256_broadcast_ss(head_b);
+  const __m256 scale = _mm256_broadcast_ss(head_scale);
+  int f = 0;
+  for (; f + 32 <= N; f += 32)
+  {
+    __m256 y0 = bias, y1 = bias, y2 = bias, y3 = bias;
+    for (int k = 0; k < kHeadKernelSize; k++)
+    {
+      const float* wk = hw + static_cast<size_t>(k) * wstride;
+      const int base = hb[k] + f;
+      NAM_A2_PLANAR_KEEP_LOOP
+      for (int j = 0; j < C; j++)
+      {
+        const __m256 w = _mm256_broadcast_ss(wk + j);
+        const float* x = p[j] + base;
+        y0 = madd8(y0, _mm256_loadu_ps(x), w);
+        y1 = madd8(y1, _mm256_loadu_ps(x + 8), w);
+        y2 = madd8(y2, _mm256_loadu_ps(x + 16), w);
+        y3 = madd8(y3, _mm256_loadu_ps(x + 24), w);
+      }
+    }
+    _mm256_storeu_ps(out + f, _mm256_mul_ps(y0, scale));
+    _mm256_storeu_ps(out + f + 8, _mm256_mul_ps(y1, scale));
+    _mm256_storeu_ps(out + f + 16, _mm256_mul_ps(y2, scale));
+    _mm256_storeu_ps(out + f + 24, _mm256_mul_ps(y3, scale));
+  }
+  if (f + 16 <= N)
+  {
+    __m256 y0 = bias, y1 = bias;
+    for (int k = 0; k < kHeadKernelSize; k++)
+    {
+      const float* wk = hw + static_cast<size_t>(k) * wstride;
+      const int base = hb[k] + f;
+      NAM_A2_PLANAR_KEEP_LOOP
+      for (int j = 0; j < C; j++)
+      {
+        const __m256 w = _mm256_broadcast_ss(wk + j);
+        const float* x = p[j] + base;
+        y0 = madd8(y0, _mm256_loadu_ps(x), w);
+        y1 = madd8(y1, _mm256_loadu_ps(x + 8), w);
+      }
+    }
+    _mm256_storeu_ps(out + f, _mm256_mul_ps(y0, scale));
+    _mm256_storeu_ps(out + f + 8, _mm256_mul_ps(y1, scale));
+    f += 16;
+  }
+  if (f + 8 <= N)
+  {
+    __m256 y = bias;
+    for (int k = 0; k < kHeadKernelSize; k++)
+    {
+      const float* wk = hw + static_cast<size_t>(k) * wstride;
+      const int base = hb[k] + f;
+      NAM_A2_PLANAR_KEEP_LOOP
+      for (int j = 0; j < C; j++)
+        y = madd8(y, _mm256_loadu_ps(p[j] + base), _mm256_broadcast_ss(wk + j));
+    }
+    _mm256_storeu_ps(out + f, _mm256_mul_ps(y, scale));
+    f += 8;
+  }
+  // The four-lane code that runs next is not VEX-encoded.
+  _mm256_zeroupper();
+  return f;
 }
     #endif // NAM_A2_PLANAR_X86
 
@@ -599,6 +777,15 @@ class A2PlanarLite : public DSP
   using Ring = PlanarRing<C>;
 
 public:
+    #if defined(NAM_A2_PLANAR_X86)
+  /// \param wide Run the eight-lane kernels on blocks long enough for them.
+  A2PlanarLite(const std::vector<float>& weights, double expected_sample_rate, bool wide)
+  : A2PlanarLite(weights, expected_sample_rate)
+  {
+    _wide = wide;
+  }
+    #endif
+
   A2PlanarLite(const std::vector<float>& weights, double expected_sample_rate)
   : DSP(/*in_channels=*/1, /*out_channels=*/1, expected_sample_rate)
   , _w(parse_weights<C>(weights))
@@ -766,6 +953,10 @@ private:
     float* hs[C] = {hsum(0), hsum(1), hsum(2)};
 
     int f = 0;
+    #if defined(NAM_A2_PLANAR_X86)
+    if (_wide && N >= 8)
+      f = wide_run<K, StoreHead, DoL1x1>(P, _cond.data(), h, tapb, N, d, hs);
+    #endif
     for (; f + kLiteTile <= N; f += kLiteTile)
       tile<K, kLiteVecs, StoreHead, DoL1x1>(P, h, tapb, f, d, hs);
     for (; f + 4 <= N; f += 4)
@@ -1007,6 +1198,125 @@ private:
         d[c][f] = h[c][tapb[K - 1] + f] + t[c];
     }
   }
+
+  /// Every whole group of eight frames in the block, on 256-bit registers.
+  /// Returns how many frames it covered; the four-lane kernels take the rest.
+  template <int K, bool StoreHead, bool DoL1x1>
+  NAM_A2_PLANAR_AVX static int wide_run(const LiteLayer& P, const float* cond, const float* const* h,
+                                        const int (&tapb)[K], int N, float* const* d, float* const* hs)
+  {
+    int f = 0;
+    for (; f + 16 <= N; f += 16)
+      tile8<K, 2, StoreHead, DoL1x1>(P, cond, h, tapb, f, d, hs);
+    if (f + 8 <= N)
+    {
+      tile8<K, 1, StoreHead, DoL1x1>(P, cond, h, tapb, f, d, hs);
+      f += 8;
+    }
+    // The four-lane code that runs next is not VEX-encoded.
+    _mm256_zeroupper();
+    return f;
+  }
+
+  /// tile() and post() at eight lanes: NVEC x 8 frames. Lane for lane the same
+  /// chain -- bias, then per tap the three inputs in increasing order, then the
+  /// mixin -- with the three weights of an input broadcast once and shared by
+  /// every vector of the tile.
+  template <int K, int NVEC, bool StoreHead, bool DoL1x1>
+  NAM_A2_PLANAR_AVX_INLINE static void tile8(const LiteLayer& P, const float* cond, const float* const* h,
+                                             const int (&tapb)[K], int f0, float* const* d, float* const* hs)
+  {
+    __m256 a0[NVEC], a1[NVEC], a2[NVEC];
+    {
+      const __m256 b0 = _mm256_broadcast_ss(P.conv_b.data());
+      const __m256 b1 = _mm256_broadcast_ss(P.conv_b.data() + 1);
+      const __m256 b2 = _mm256_broadcast_ss(P.conv_b.data() + 2);
+      for (int v = 0; v < NVEC; v++)
+      {
+        a0[v] = b0;
+        a1[v] = b1;
+        a2[v] = b2;
+      }
+    }
+
+    const float* cw = P.conv_w.data();
+    NAM_A2_PLANAR_KEEP_LOOP
+    for (int k = 0; k < K; k++)
+    {
+      const float* wk = cw + static_cast<size_t>(k) * 12;
+      const int b = tapb[k] + f0;
+      NAM_A2_PLANAR_KEEP_LOOP
+      for (int j = 0; j < C; j++)
+      {
+        const __m256 w0 = _mm256_broadcast_ss(wk + 3 * j);
+        const __m256 w1 = _mm256_broadcast_ss(wk + 3 * j + 1);
+        const __m256 w2 = _mm256_broadcast_ss(wk + 3 * j + 2);
+        const float* hp = h[j] + b;
+        for (int v = 0; v < NVEC; v++)
+        {
+          const __m256 s = _mm256_loadu_ps(hp + 8 * v);
+          a0[v] = madd8(a0[v], s, w0);
+          a1[v] = madd8(a1[v], s, w1);
+          a2[v] = madd8(a2[v], s, w2);
+        }
+      }
+    }
+
+    const __m256 zero = _mm256_setzero_ps();
+    {
+      const __m256 slope = _mm256_set1_ps(kLeakySlope);
+      const __m256 m0 = _mm256_broadcast_ss(P.mixin_w.data());
+      const __m256 m1 = _mm256_broadcast_ss(P.mixin_w.data() + 1);
+      const __m256 m2 = _mm256_broadcast_ss(P.mixin_w.data() + 2);
+      for (int v = 0; v < NVEC; v++)
+      {
+        const __m256 cf = _mm256_loadu_ps(cond + f0 + 8 * v);
+        a0[v] = leaky8(madd8(a0[v], cf, m0), zero, slope);
+        a1[v] = leaky8(madd8(a1[v], cf, m1), zero, slope);
+        a2[v] = leaky8(madd8(a2[v], cf, m2), zero, slope);
+      }
+    }
+
+    for (int v = 0; v < NVEC; v++)
+    {
+      const int o = f0 + 8 * v;
+      if constexpr (StoreHead)
+      {
+        // The add against +0.0 is deliberate; see post().
+        _mm256_storeu_ps(hs[0] + o, _mm256_add_ps(zero, a0[v]));
+        _mm256_storeu_ps(hs[1] + o, _mm256_add_ps(zero, a1[v]));
+        _mm256_storeu_ps(hs[2] + o, _mm256_add_ps(zero, a2[v]));
+      }
+      else
+      {
+        _mm256_storeu_ps(hs[0] + o, _mm256_add_ps(_mm256_loadu_ps(hs[0] + o), a0[v]));
+        _mm256_storeu_ps(hs[1] + o, _mm256_add_ps(_mm256_loadu_ps(hs[1] + o), a1[v]));
+        _mm256_storeu_ps(hs[2] + o, _mm256_add_ps(_mm256_loadu_ps(hs[2] + o), a2[v]));
+      }
+    }
+
+    if constexpr (DoL1x1)
+    {
+      const float* lw = P.l1x1_w.data();
+      const int last_tap = tapb[K - 1];
+      for (int i = 0; i < C; i++)
+      {
+        const __m256 bi = _mm256_broadcast_ss(P.l1x1_b.data() + i);
+        const __m256 l0 = _mm256_broadcast_ss(lw + i);
+        const __m256 l1 = _mm256_broadcast_ss(lw + 3 + i);
+        const __m256 l2 = _mm256_broadcast_ss(lw + 6 + i);
+        for (int v = 0; v < NVEC; v++)
+        {
+          const int o = f0 + 8 * v;
+          __m256 u = madd8(bi, a0[v], l0);
+          u = madd8(u, a1[v], l1);
+          u = madd8(u, a2[v], l2);
+          _mm256_storeu_ps(d[i] + o, _mm256_add_ps(_mm256_loadu_ps(h[i] + last_tap + o), u));
+        }
+      }
+    }
+  }
+
     #endif
 
   /// Head rechannel: K=16, dilation 1, three channels down to one, plus bias and
@@ -1029,6 +1339,10 @@ private:
     float* out = _head_out.data();
 
     int f = 0;
+    #if defined(NAM_A2_PLANAR_X86)
+    if (_wide && N >= 8)
+      f = head_wide<C>(p, hb, hw, 4, &_w.head_b, &_w.head_scale, out, N);
+    #endif
     for (; f + 4 <= N; f += 4)
     {
       float32x4_t y = vdupq_n_f32(_w.head_b);
@@ -1077,6 +1391,10 @@ private:
 
   PlanarWeights<C> _w;
   int _prewarm_samples = 0;
+    #if defined(NAM_A2_PLANAR_X86)
+  /// Run the eight-lane kernels on blocks long enough for them.
+  bool _wide = false;
+    #endif
 
   std::array<LiteLayer, kNumLayers> _p;
   std::vector<float> _head_w4;
@@ -1132,6 +1450,17 @@ constexpr int kFullTile = 8;
     #endif
 constexpr int kFullVecs = kFullTile / 4;
 
+    #if defined(NAM_A2_PLANAR_X86)
+/// Groups of four chains in a 32-frame eight-lane tile: one runs an output
+/// channel at a time, two run a pair. (The 16- and 8-frame tiles always run
+/// two groups; see tile8.)
+      #if defined(_MSC_VER) && !defined(__clang__)
+constexpr int kFullWideGroups32 = 1;
+      #else
+constexpr int kFullWideGroups32 = 2;
+      #endif
+    #endif
+
 /// Independent head chains. The head is a 128-deep serial FMA chain per frame,
 /// so it is latency-bound rather than throughput-bound; running eight chains at
 /// once costs nothing in registers and nothing in exactness, because each chain
@@ -1158,6 +1487,15 @@ class A2PlanarFull : public DSP
   using Ring = PlanarRing<C>;
 
 public:
+    #if defined(NAM_A2_PLANAR_X86)
+  /// \param wide Run the eight-lane kernels on blocks long enough for them.
+  A2PlanarFull(const std::vector<float>& weights, double expected_sample_rate, bool wide)
+  : A2PlanarFull(weights, expected_sample_rate)
+  {
+    _wide = wide;
+  }
+    #endif
+
   A2PlanarFull(const std::vector<float>& weights, double expected_sample_rate)
   : DSP(/*in_channels=*/1, /*out_channels=*/1, expected_sample_rate)
   , _w(parse_weights<C>(weights))
@@ -1320,6 +1658,10 @@ private:
     const float* lt = _l1x1t.data() + static_cast<size_t>(li) * C * C;
 
     int f = 0;
+    #if defined(NAM_A2_PLANAR_X86)
+    if (_wide && N >= 8)
+      f = wide_run<K, StoreHead, DoL1x1>(L, lt, _cond.data(), h, tapb, N, d, hs);
+    #endif
     for (; f + kFullTile <= N; f += kFullTile)
       tile<K, kFullVecs, StoreHead, DoL1x1>(L, lt, h, tapb, f, d, hs);
     for (; f + 4 <= N; f += 4)
@@ -1573,6 +1915,249 @@ private:
     }
   }
 
+    #if defined(NAM_A2_PLANAR_X86)
+  /// Every whole group of eight frames in the block, on 256-bit registers.
+  /// Returns how many frames it covered; the four-lane kernels take the rest.
+  template <int K, bool StoreHead, bool DoL1x1>
+  NAM_A2_PLANAR_AVX static int wide_run(const PlanarLayerWeights<C>& L, const float* lt, const float* cond,
+                                        const float* const* h, const int (&tapb)[K], int N, float* const* d,
+                                        float* const* hs)
+  {
+    int f = 0;
+    for (; f + 32 <= N; f += 32)
+      tile8<K, 4, StoreHead, DoL1x1>(L, lt, cond, h, tapb, f, d, hs);
+    if (f + 16 <= N)
+    {
+      tile8<K, 2, StoreHead, DoL1x1>(L, lt, cond, h, tapb, f, d, hs);
+      f += 16;
+    }
+    if (f + 8 <= N)
+    {
+      tile8<K, 1, StoreHead, DoL1x1>(L, lt, cond, h, tapb, f, d, hs);
+      f += 8;
+    }
+    // The four-lane code that runs next is not VEX-encoded.
+    _mm256_zeroupper();
+    return f;
+  }
+
+  /// One input channel's products for four chains at once.
+  ///
+  /// A tile always runs four chains, because that is what keeps the adds from
+  /// waiting on each other; what a chain *is* depends on how many frames the
+  /// tile has. With NVEC vectors of eight frames, chain c is output c / NVEC
+  /// over the frames of vector c % NVEC:
+  ///
+  ///     NVEC 4   one output,   32 frames
+  ///     NVEC 2   two outputs,  16 frames
+  ///     NVEC 1   four outputs,  8 frames
+  ///
+  /// `x` is the input channel's frames and `w` its weight for the first output,
+  /// with the next output's `wstep` floats on.
+  template <int NVEC>
+  NAM_A2_PLANAR_AVX_INLINE static void products(const float* x, const float* w, int wstep, __m256& p0, __m256& p1,
+                                                __m256& p2, __m256& p3)
+  {
+    if constexpr (NVEC == 4)
+    {
+      const __m256 w0 = _mm256_broadcast_ss(w);
+      p0 = _mm256_mul_ps(_mm256_loadu_ps(x), w0);
+      p1 = _mm256_mul_ps(_mm256_loadu_ps(x + 8), w0);
+      p2 = _mm256_mul_ps(_mm256_loadu_ps(x + 16), w0);
+      p3 = _mm256_mul_ps(_mm256_loadu_ps(x + 24), w0);
+    }
+    else if constexpr (NVEC == 2)
+    {
+      const __m256 w0 = _mm256_broadcast_ss(w);
+      const __m256 w1 = _mm256_broadcast_ss(w + wstep);
+      const __m256 s0 = _mm256_loadu_ps(x);
+      const __m256 s1 = _mm256_loadu_ps(x + 8);
+      p0 = _mm256_mul_ps(s0, w0);
+      p1 = _mm256_mul_ps(s1, w0);
+      p2 = _mm256_mul_ps(s0, w1);
+      p3 = _mm256_mul_ps(s1, w1);
+    }
+    else
+    {
+      const __m256 s = _mm256_loadu_ps(x);
+      p0 = _mm256_mul_ps(s, _mm256_broadcast_ss(w));
+      p1 = _mm256_mul_ps(s, _mm256_broadcast_ss(w + wstep));
+      p2 = _mm256_mul_ps(s, _mm256_broadcast_ss(w + 2 * wstep));
+      p3 = _mm256_mul_ps(s, _mm256_broadcast_ss(w + 3 * wstep));
+    }
+  }
+
+  /// tile() and post() at eight lanes: NVEC x 8 frames, 4 / NVEC output
+  /// channels at a time.
+  ///
+  /// The four-lane tile runs the taps outermost and holds all eight outputs'
+  /// totals and partials at once, which is sixteen accumulators per vector.
+  /// Here the output channels are outermost, so four totals and four partials
+  /// are live whatever the tile's width. A lane computes the same thing either
+  /// way: output i's chain reads only inputs, never another output.
+  ///
+  ///     z_i = 0;  per tap k:  t = W_k(i,0) * x_0;  for j = 1..7: t = t + W_k(i,j) * x_j;  z_i = z_i + t
+  ///
+  /// Seeding the partial with a product rather than adding it to zero is the
+  /// AArch64 form's shortcut, and exact for the reason given there, with one
+  /// thing to add now that each step rounds on its own: the two can differ in
+  /// the sign of a zero partial, and z, which starts at +0.0 and so is never
+  /// -0.0, absorbs that in the add.
+  ///
+  /// The accumulators are named variables rather than arrays indexed in a
+  /// loop. MSVC 19.44 leaves a four-trip loop as a loop and its accumulator
+  /// array in memory, and the kernel then runs at the speed of the four-lane
+  /// one.
+  template <int K, int NVEC, bool StoreHead, bool DoL1x1>
+  NAM_A2_PLANAR_AVX_INLINE static void tile8(const PlanarLayerWeights<C>& L, const float* lt, const float* cond,
+                                             const float* const* h, const int (&tapb)[K], int f0, float* const* d,
+                                             float* const* hs)
+  {
+    constexpr int kOuts = 4 / NVEC;
+    constexpr int kGroups = (NVEC == 4) ? kFullWideGroups32 : 2;
+    // The activations, kept for the layer1x1 below.
+    alignas(32) float zb[C][8 * NVEC];
+    const __m256 zero = _mm256_setzero_ps();
+    const float* cw = L.conv_w.data();
+
+    for (int i0 = 0; i0 < C; i0 += kOuts * kGroups)
+    {
+      __m256 z0 = zero, z1 = zero, z2 = zero, z3 = zero;
+      [[maybe_unused]] __m256 y0 = zero, y1 = zero, y2 = zero, y3 = zero;
+      for (int k = 0; k < K; k++)
+      {
+        // W_k(i, j) is at [k*C*C + j*C + i].
+        const float* wk = cw + static_cast<size_t>(k) * C * C + i0;
+        const int base = tapb[k] + f0;
+        __m256 t0, t1, t2, t3;
+        [[maybe_unused]] __m256 r0, r1, r2, r3;
+        products<NVEC>(h[0] + base, wk, 1, t0, t1, t2, t3);
+        if constexpr (kGroups == 2)
+          products<NVEC>(h[0] + base, wk + kOuts, 1, r0, r1, r2, r3);
+        NAM_A2_PLANAR_KEEP_LOOP
+        for (int j = 1; j < C; j++)
+        {
+          __m256 p0, p1, p2, p3;
+          products<NVEC>(h[j] + base, wk + j * C, 1, p0, p1, p2, p3);
+          t0 = _mm256_add_ps(t0, p0);
+          t1 = _mm256_add_ps(t1, p1);
+          t2 = _mm256_add_ps(t2, p2);
+          t3 = _mm256_add_ps(t3, p3);
+          if constexpr (kGroups == 2)
+          {
+            products<NVEC>(h[j] + base, wk + j * C + kOuts, 1, p0, p1, p2, p3);
+            r0 = _mm256_add_ps(r0, p0);
+            r1 = _mm256_add_ps(r1, p1);
+            r2 = _mm256_add_ps(r2, p2);
+            r3 = _mm256_add_ps(r3, p3);
+          }
+        }
+        z0 = _mm256_add_ps(z0, t0);
+        z1 = _mm256_add_ps(z1, t1);
+        z2 = _mm256_add_ps(z2, t2);
+        z3 = _mm256_add_ps(z3, t3);
+        if constexpr (kGroups == 2)
+        {
+          y0 = _mm256_add_ps(y0, r0);
+          y1 = _mm256_add_ps(y1, r1);
+          y2 = _mm256_add_ps(y2, r2);
+          y3 = _mm256_add_ps(y3, r3);
+        }
+      }
+      activate<NVEC, 0, StoreHead>(z0, L, cond, i0, f0, zb, hs);
+      activate<NVEC, 1, StoreHead>(z1, L, cond, i0, f0, zb, hs);
+      activate<NVEC, 2, StoreHead>(z2, L, cond, i0, f0, zb, hs);
+      activate<NVEC, 3, StoreHead>(z3, L, cond, i0, f0, zb, hs);
+      if constexpr (kGroups == 2)
+      {
+        activate<NVEC, 0, StoreHead>(y0, L, cond, i0 + kOuts, f0, zb, hs);
+        activate<NVEC, 1, StoreHead>(y1, L, cond, i0 + kOuts, f0, zb, hs);
+        activate<NVEC, 2, StoreHead>(y2, L, cond, i0 + kOuts, f0, zb, hs);
+        activate<NVEC, 3, StoreHead>(y3, L, cond, i0 + kOuts, f0, zb, hs);
+      }
+    }
+
+    if constexpr (DoL1x1)
+    {
+      const int last = tapb[K - 1] + f0;
+      for (int i0 = 0; i0 < C; i0 += kOuts * kGroups)
+      {
+        // L(i, j) is at [i*C + j]. u_i sums over j in increasing order, seeded
+        // with the first product as post() seeds it.
+        const float* lw = lt + static_cast<size_t>(i0) * C;
+        __m256 u0, u1, u2, u3;
+        [[maybe_unused]] __m256 v0, v1, v2, v3;
+        products<NVEC>(zb[0], lw, C, u0, u1, u2, u3);
+        if constexpr (kGroups == 2)
+          products<NVEC>(zb[0], lw + kOuts * C, C, v0, v1, v2, v3);
+        NAM_A2_PLANAR_KEEP_LOOP
+        for (int j = 1; j < C; j++)
+        {
+          __m256 p0, p1, p2, p3;
+          products<NVEC>(zb[j], lw + j, C, p0, p1, p2, p3);
+          u0 = _mm256_add_ps(u0, p0);
+          u1 = _mm256_add_ps(u1, p1);
+          u2 = _mm256_add_ps(u2, p2);
+          u3 = _mm256_add_ps(u3, p3);
+          if constexpr (kGroups == 2)
+          {
+            products<NVEC>(zb[j], lw + kOuts * C + j, C, p0, p1, p2, p3);
+            v0 = _mm256_add_ps(v0, p0);
+            v1 = _mm256_add_ps(v1, p1);
+            v2 = _mm256_add_ps(v2, p2);
+            v3 = _mm256_add_ps(v3, p3);
+          }
+        }
+        residual<NVEC, 0>(u0, L, h, last, i0, f0, d);
+        residual<NVEC, 1>(u1, L, h, last, i0, f0, d);
+        residual<NVEC, 2>(u2, L, h, last, i0, f0, d);
+        residual<NVEC, 3>(u3, L, h, last, i0, f0, d);
+        if constexpr (kGroups == 2)
+        {
+          residual<NVEC, 0>(v0, L, h, last, i0 + kOuts, f0, d);
+          residual<NVEC, 1>(v1, L, h, last, i0 + kOuts, f0, d);
+          residual<NVEC, 2>(v2, L, h, last, i0 + kOuts, f0, d);
+          residual<NVEC, 3>(v3, L, h, last, i0 + kOuts, f0, d);
+        }
+      }
+    }
+  }
+
+  /// One chain's conv total to its activation: bias, then the mixin as a
+  /// product and a separate add, then LeakyReLU, as post() has them. Leaves the
+  /// activation in `zb` for the layer1x1 and adds it to head_sum.
+  template <int NVEC, int Chain, bool StoreHead>
+  NAM_A2_PLANAR_AVX_INLINE static void activate(__m256 z, const PlanarLayerWeights<C>& L, const float* cond, int i0,
+                                                int f0, float (&zb)[C][8 * NVEC], float* const* hs)
+  {
+    const int i = i0 + Chain / NVEC;
+    const int o = 8 * (Chain % NVEC);
+    const __m256 zero = _mm256_setzero_ps();
+    __m256 a = _mm256_add_ps(z, _mm256_broadcast_ss(L.conv_b.data() + i));
+    a = _mm256_add_ps(a, _mm256_mul_ps(_mm256_loadu_ps(cond + f0 + o), _mm256_broadcast_ss(L.mixin_w.data() + i)));
+    a = leaky8(a, zero, _mm256_set1_ps(kLeakySlope));
+    _mm256_store_ps(zb[i] + o, a);
+    float* p = hs[i] + f0 + o;
+    // The add against +0.0 in the store case is deliberate; see post().
+    if constexpr (StoreHead)
+      _mm256_storeu_ps(p, _mm256_add_ps(zero, a));
+    else
+      _mm256_storeu_ps(p, _mm256_add_ps(_mm256_loadu_ps(p), a));
+  }
+
+  /// One chain's layer1x1 sum to the next layer's input: (input + u) + bias.
+  template <int NVEC, int Chain>
+  NAM_A2_PLANAR_AVX_INLINE static void residual(__m256 u, const PlanarLayerWeights<C>& L, const float* const* h,
+                                                int last, int i0, int f0, float* const* d)
+  {
+    const int i = i0 + Chain / NVEC;
+    const int o = 8 * (Chain % NVEC);
+    const __m256 prev = _mm256_loadu_ps(h[i] + last + o);
+    _mm256_storeu_ps(d[i] + f0 + o, _mm256_add_ps(_mm256_add_ps(prev, u), _mm256_broadcast_ss(L.l1x1_b.data() + i)));
+  }
+
+    #endif // NAM_A2_PLANAR_X86
+
   /// Head rechannel: K=16, dilation 1, eight channels down to one, plus bias and
   /// scale. a2_fast runs 128 sequential FMAs per frame; here the same 128 FMAs
   /// cover four frames at a time, and kFullHeadVecs of those chains run
@@ -1593,6 +2178,10 @@ private:
     float* out = _head_out.data();
 
     int f = 0;
+    #if defined(NAM_A2_PLANAR_X86)
+    if (_wide && N >= 8)
+      f = head_wide<C>(p, hb, hw, C, &_w.head_b, &_w.head_scale, out, N);
+    #endif
     for (; f + 4 * kFullHeadVecs <= N; f += 4 * kFullHeadVecs)
     {
       float32x4_t y[kFullHeadVecs];
@@ -1678,6 +2267,10 @@ private:
 
   PlanarWeights<C> _w;
   int _prewarm_samples = 0;
+    #if defined(NAM_A2_PLANAR_X86)
+  /// Run the eight-lane kernels on blocks long enough for them.
+  bool _wide = false;
+    #endif
 
   std::vector<float> _head_w;
   std::vector<float> _l1x1t;
@@ -1697,12 +2290,34 @@ private:
 
 } // namespace
 
-std::unique_ptr<DSP> create_a2_planar_model(int channels, std::vector<float> weights, double expected_sample_rate)
+bool a2_planar_runs_wide()
 {
+    #if defined(NAM_A2_PLANAR_X86)
+  static const bool wide = cpu_runs_wide();
+  return wide;
+    #else
+  return false;
+    #endif
+}
+
+std::unique_ptr<DSP> create_a2_planar_model(int channels, std::vector<float> weights, double expected_sample_rate,
+                                            bool allow_wide)
+{
+    #if defined(NAM_A2_PLANAR_X86)
+  const bool wide = allow_wide && a2_planar_runs_wide();
+  if (channels == 3)
+    return std::make_unique<A2PlanarLite>(weights, expected_sample_rate, wide);
+  if (channels == 8)
+    return std::make_unique<A2PlanarFull>(weights, expected_sample_rate, wide);
+    #else
+  // No second width on ARM, and nothing of it in the ARM build: this is the
+  // code that was here before there was one.
+  (void)allow_wide;
   if (channels == 3)
     return std::make_unique<A2PlanarLite>(weights, expected_sample_rate);
   if (channels == 8)
     return std::make_unique<A2PlanarFull>(weights, expected_sample_rate);
+    #endif
   return nullptr;
 }
 

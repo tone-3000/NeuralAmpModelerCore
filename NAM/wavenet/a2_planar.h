@@ -1,7 +1,7 @@
 #pragma once
 
 // Planar kernels for the A2 fast path: NEON on AArch64 and ARMv7, SSE2 on
-// x86-64.
+// x86-64, and AVX on the x86-64 processors that have it.
 //
 // These are drop-in replacements for A2FastModel<3> and A2FastModel<8> that
 // produce **bit-identical** output: not "within a tolerance", not "below the
@@ -42,6 +42,13 @@
 //   ARMv7      A2-Full       8     8  broadcast  plain loop nest
 //   x86-64     A2-Lite       3     8  broadcast  --
 //   x86-64     A2-Full       8     4  broadcast  plain loop nest
+//   x86-64 /8  A2-Lite       3    16  broadcast  --
+//   x86-64 /8  A2-Full       8    32  broadcast  output channel outermost
+//
+// The last two rows are not a seventh and eighth configuration of that engine
+// but a second set of kernels in front of it: eight lanes instead of four, on
+// the x86-64 processors that have AVX, chosen when the model is built. They
+// have a section of their own below.
 //
 // "by-lane" is vfmaq_laneq_f32, which encodes the lane in the instruction;
 // "broadcast" is vld1q_dup_f32 at the point of use, because ARMv7 has no
@@ -70,6 +77,10 @@
 //
 // The x86-64 rows name the compiler because there the compiler moves the
 // figure as much as a change of part would. See the x86-64 section below.
+// They are the four-lane kernels, which is what an x86-64 part without AVX2
+// runs. Both parts in them have it and now run eight lanes: the i5-8500T
+// reads 3.8x to 5.8x there, tabulated in the eight-lane section, and the
+// i7-8700B has not been measured again.
 //
 // The M2 rows are carried from the Apple Silicon campaign these kernels came
 // out of, and have not been re-measured since; every other row is a direct
@@ -204,10 +215,8 @@
 //     may contract a2_fast's scalar chain and Eigen fuses its pmadd, so
 //     a2_fast's own output changes; with AVX Eigen moves to eight-wide packets,
 //     whose product paths were not checked against this order. This is also
-//     why there is no AVX2 kernel here: an eight-lane version of this
-//     arithmetic would be exact only against a reference built without AVX,
-//     which means selecting it at run time, and that is a different piece of
-//     work from this one.
+//     why the eight-lane kernels are selected at run time and not by building
+//     with AVX: they are exact only against a reference built without it.
 //   * **No fast-math** (__FAST_MATH__, _M_FP_FAST), which licenses the compiler
 //     to reassociate the reference.
 //   * **Eigen vectorising** (no EIGEN_DONT_VECTORIZE), because the scalar
@@ -222,6 +231,84 @@
 // a2_planar.cpp are GCC's and Clang's there, with MSVC timed at each width
 // chosen and at one neighbour of it; Apple clang and the AMD part ran the
 // widths as chosen.
+//
+// -----------------------------------------------------------------------------
+// x86-64, eight lanes
+//
+// The four-lane kernels leave half of every register an AVX part has unused.
+// The eight-lane ones are the same chains on 256-bit registers: eight frames
+// of a channel to a register, a multiply and then an add per term, never
+// fused. A lane of vmulps and vaddps is the same IEEE operation as a lane of
+// mulps and addps, so each frame's result is the one the four-lane kernel
+// computes for it, which is the one a2_fast computes.
+//
+// What makes that safe to ship is what does not change:
+//
+//   * **The build.** It stays at the SSE2 baseline, and the gate above still
+//     closes if AVX is enabled for it, so the reference is the reference it
+//     was. Only the eight-lane functions are compiled for AVX, one by one
+//     (a target attribute under GCC and Clang; MSVC needs nothing), in this
+//     same translation unit. No second object, no build flags, nothing for a
+//     build system to get wrong.
+//   * **The four-lane kernels.** They are what runs on every other x86-64
+//     part, and on this one for what is left of a block: the eight-lane
+//     kernels take whole runs of 32, 16 and 8 frames from the front of it and
+//     return how far they got. A block of fewer than eight frames never
+//     enters them.
+//   * **ARM.** None of this is compiled there.
+//
+// **Selection** happens once, when a model is built: CPUID says AVX, the
+// operating system says it saves the upper halves of the registers (OSXSAVE,
+// and XCR0 with the XMM and YMM bits set), and CPUID says AVX2. The kernels
+// use no AVX2 instruction; that bit stands in for "256-bit arithmetic is
+// worth using here", which CPUID does not otherwise report. It keeps Sandy
+// Bridge and Ivy Bridge, AMD's Bulldozer line and Jaguar on four lanes.
+//
+// Measured on the Core i5-8500T, bit-identical to a2_fast throughout:
+//
+//   compiler     submodel   vs a2_fast  vs four lanes  conditions
+//   ------------------------------------------------------------------
+//   MSVC 19.44   A2-Lite         5.79x          1.74x  block 32
+//   MSVC 19.44   A2-Full         4.43x          2.84x  block 32
+//   GCC 13.3     A2-Lite         3.83x          1.79x  block 32
+//   GCC 13.3     A2-Full         3.87x          2.29x  block 32
+//   Clang 18.1   A2-Lite         4.03x          1.88x  block 32
+//   Clang 18.1   A2-Full         4.45x          2.27x  block 32
+//
+//   * 32 block sizes from 1 to 1024 frames under each of the three compilers,
+//     bench_a2_planar over one or two seconds of audio a pass: bit-identical
+//     at every size, for the model that runs eight lanes and the one that is
+//     held to four. From eight frames up the eight-lane model is faster at
+//     every size, by 1.1x at the worst (A2-Lite at 15 frames, where seven of
+//     them are left to four lanes) and by 2.0x to 2.1x (A2-Lite) and 2.4x to
+//     3.1x (A2-Full) at 256 frames and beyond. Below eight frames the two are
+//     the same code and read within 2% of each other, bar one reading of 4%
+//     in the eight-lane model's favour.
+//   * GCC's and Clang's binaries under QEMU as a Nehalem (no AVX) and a Sandy
+//     Bridge (AVX without AVX2) run four lanes and nothing else, and as a
+//     Haswell run eight; bit-identical in all three, no illegal instruction.
+//   * No VEX-encoded instruction outside the eight-lane functions and their
+//     helpers, by disassembly, under all three compilers. (MSVC's object has
+//     four vpmullq in each of two other functions: its vectoriser's own
+//     AVX-512 path, behind its own run-time check, and there without any of
+//     this.)
+//
+// What was not measured, and a reader with the part should: anything from AMD;
+// the parts that have AVX2 and execute a 256-bit operation as two 128-bit
+// halves (Zen and Zen+, and Intel's E-cores), where eight lanes should be
+// level with four rather than ahead of it; Apple clang; an x86-64 build
+// running translated on ARM, where Rosetta 2 and Windows' Prism both report
+// AVX2 in their current versions and what they make of a 256-bit operation
+// is theirs to decide; and the parts with AVX and no AVX2, which is why the
+// selection leaves them where they were.
+//
+// The kernels are shaped by three compilers, and each difference is at the
+// point in a2_planar.cpp where it is made: accumulators are named variables
+// because MSVC keeps an array of them in memory, the short loops over taps
+// and channels are held as loops under GCC because unrolled it loads every
+// weight before the first product, and the widest A2-Full tile runs four
+// chains under MSVC and eight elsewhere because that is what each was faster
+// with.
 //
 // -----------------------------------------------------------------------------
 // What is per-architecture here, and why none of it was inherited
@@ -299,9 +386,20 @@ namespace a2_fast
 /// \param channels 3 (A2-Lite) or 8 (A2-Full); anything else yields nullptr.
 /// \param weights The A2 weight stream, consumed in A2FastModel's order.
 /// \param expected_sample_rate Passed through to DSP.
+/// \param allow_wide On x86-64, whether the model may run the eight-lane
+///        kernels where the processor has them. They produce the same bits as
+///        the four-lane ones, so this exists for the tests and the benchmark,
+///        which need to reach both. Ignored on ARM.
 /// \return The model, or nullptr when this channel count has no planar kernel
 ///         (the caller then falls back to A2FastModel).
-std::unique_ptr<DSP> create_a2_planar_model(int channels, std::vector<float> weights, double expected_sample_rate);
+std::unique_ptr<DSP> create_a2_planar_model(int channels, std::vector<float> weights, double expected_sample_rate,
+                                            bool allow_wide = true);
+
+/// \brief Whether a planar model built here and now runs eight-lane kernels.
+/// \return True on x86-64 when the processor and the operating system support
+///         them; false on ARM, and on x86-64 parts that take the four-lane
+///         kernels.
+bool a2_planar_runs_wide();
 
 } // namespace a2_fast
 } // namespace wavenet

@@ -242,6 +242,11 @@ bool bench_model(const LoadedModel& m, const Options& o)
     std::cerr << "[skip] " << m.path << ": no planar kernel for " << channels << " channels on this target\n";
     return true;
   }
+  // Where the planar model runs the eight-lane kernels, the four-lane ones it
+  // would otherwise run are checked and timed next to it.
+  std::unique_ptr<nam::DSP> narrow;
+  if (nam::wavenet::a2_fast::a2_planar_runs_wide())
+    narrow = nam::wavenet::a2_fast::create_a2_planar_model(channels, m.weights, m.sample_rate, /*allow_wide=*/false);
 
   const int total = static_cast<int>(o.seconds * m.sample_rate);
   std::vector<NAM_SAMPLE> input(total);
@@ -254,9 +259,12 @@ bool bench_model(const LoadedModel& m, const Options& o)
   }
   std::vector<NAM_SAMPLE> out_reference(total, static_cast<NAM_SAMPLE>(0));
   std::vector<NAM_SAMPLE> out_planar(total, static_cast<NAM_SAMPLE>(0));
+  std::vector<NAM_SAMPLE> out_narrow(narrow ? total : 0, static_cast<NAM_SAMPLE>(0));
 
   reference->Reset(m.sample_rate, o.buffer_size);
   planar->Reset(m.sample_rate, o.buffer_size);
+  if (narrow)
+    narrow->Reset(m.sample_rate, o.buffer_size);
 
   const std::string arch = (channels == 3) ? "A2-Lite" : "A2-Full";
   std::cout << "\n== " << m.path << (m.note.empty() ? "" : ("  [" + m.note + "]")) << "\n"
@@ -275,7 +283,20 @@ bool bench_model(const LoadedModel& m, const Options& o)
               << ", planar=" << out_planar[static_cast<size_t>(diff)] << "). Not timing.\n";
     return false;
   }
-  std::cout << "   parity: bit-identical over all " << total << " frames\n";
+  if (narrow)
+  {
+    run_pass(*narrow, input, out_narrow, o.buffer_size);
+    const long long diff4 = first_difference(out_reference, out_narrow);
+    if (diff4 >= 0)
+    {
+      std::cerr << "   PARITY FAILED (four lanes): first difference at sample " << diff4 << " of " << total
+                << " (reference=" << out_reference[static_cast<size_t>(diff4)]
+                << ", planar=" << out_narrow[static_cast<size_t>(diff4)] << "). Not timing.\n";
+      return false;
+    }
+  }
+  std::cout << "   parity: bit-identical over all " << total << " frames" << (narrow ? " (eight lanes, and four)" : "")
+            << "\n";
 
   // --- Warm up, then time -----------------------------------------------------
   const int warmup_passes = std::max(1, static_cast<int>(o.warmup_seconds / o.seconds + 0.5));
@@ -283,9 +304,11 @@ bool bench_model(const LoadedModel& m, const Options& o)
   {
     run_pass(*reference, input, out_reference, o.buffer_size);
     run_pass(*planar, input, out_planar, o.buffer_size);
+    if (narrow)
+      run_pass(*narrow, input, out_narrow, o.buffer_size);
   }
 
-  std::vector<double> t_reference, t_planar;
+  std::vector<double> t_reference, t_planar, t_narrow;
   t_reference.reserve(o.passes);
   t_planar.reserve(o.passes);
   for (int i = 0; i < o.passes; i++)
@@ -293,6 +316,8 @@ bool bench_model(const LoadedModel& m, const Options& o)
     // Interleaved, so a slow patch on the machine lands on both.
     t_reference.push_back(run_pass(*reference, input, out_reference, o.buffer_size));
     t_planar.push_back(run_pass(*planar, input, out_planar, o.buffer_size));
+    if (narrow)
+      t_narrow.push_back(run_pass(*narrow, input, out_narrow, o.buffer_size));
   }
 
   const Timing r = summarise(t_reference, o.accept_fraction);
@@ -306,6 +331,15 @@ bool bench_model(const LoadedModel& m, const Options& o)
             << std::setw(9) << r.slowest << "   " << std::setw(8) << (audio_ms / r.mean) << "\n";
   std::cout << "   planar          " << std::setw(8) << p.mean << " ms " << std::setw(9) << p.fastest << " "
             << std::setw(9) << p.slowest << "   " << std::setw(8) << (audio_ms / p.mean) << "\n";
+  if (narrow)
+  {
+    const Timing q = summarise(t_narrow, o.accept_fraction);
+    std::cout << "   planar-4        " << std::setw(8) << q.mean << " ms " << std::setw(9) << q.fastest << " "
+              << std::setw(9) << q.slowest << "   " << std::setw(8) << (audio_ms / q.mean) << "\n";
+    std::cout << std::setprecision(3) << "   eight lanes over four: " << (q.mean / p.mean) << "x on the mean, "
+              << (q.fastest / p.fastest) << "x on the fastest pass\n"
+              << std::setprecision(2);
+  }
   std::cout << std::setprecision(3) << "   speedup: " << (r.mean / p.mean) << "x on the mean, "
             << (r.fastest / p.fastest) << "x on the fastest pass\n";
   return true;
