@@ -23,6 +23,19 @@
       #else
         #include <intrin.h>
       #endif
+      #if defined(_WIN32)
+        // For IsWow64Process2 alone: see translated_on_arm64().
+        #ifndef WIN32_LEAN_AND_MEAN
+          #define WIN32_LEAN_AND_MEAN
+        #endif
+        #ifndef NOMINMAX
+          #define NOMINMAX
+        #endif
+        #include <windows.h>
+        #ifndef IMAGE_FILE_MACHINE_ARM64
+          #define IMAGE_FILE_MACHINE_ARM64 0xAA64
+        #endif
+      #endif
     #else
       #include <arm_neon.h>
     #endif
@@ -312,6 +325,35 @@ bool cpu_runs_wide()
     return false;
   return (r[1] & (1u << 5)) != 0; // EBX: AVX2
 }
+
+      #if defined(_WIN32)
+/// Whether this x86-64 process runs translated on an ARM64 machine, under
+/// Windows' x64 emulation (Prism). The emulator reports AVX2, so
+/// cpu_runs_wide() says yes there, and whether eight lanes pay off is then up
+/// to how it translates them: see a2_planar_selects_wide().
+///
+/// IsWow64Process2 is the call that tells. To an emulated x64 process it
+/// gives IMAGE_FILE_MACHINE_ARM64 as the native machine, where
+/// GetNativeSystemInfo says AMD64 and CPUID says what the emulator chooses
+/// (AuthenticAMD, "Virtual CPU", no hypervisor bit, on Windows 11 26200). It
+/// is looked up rather than linked so that a build still loads on a Windows
+/// older than 10 1709, which has no such call and no emulator either.
+bool translated_on_arm64()
+{
+  using IsWow64Process2Fn = BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+  const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+  if (kernel32 == nullptr)
+    return false;
+  // Through a pointer to a function of no arguments: the cast GCC accepts
+  // without -Wcast-function-type.
+  const auto is_wow64_process2 = reinterpret_cast<IsWow64Process2Fn>(
+    reinterpret_cast<void (*)()>(GetProcAddress(kernel32, "IsWow64Process2")));
+  if (is_wow64_process2 == nullptr)
+    return false;
+  USHORT process = 0, native = 0;
+  return is_wow64_process2(GetCurrentProcess(), &process, &native) && native == IMAGE_FILE_MACHINE_ARM64;
+}
+      #endif
 
 /// The head at eight lanes, for either model: every whole group of eight
 /// frames in the block. Returns how many frames it covered; the four-lane head
@@ -2298,6 +2340,35 @@ bool a2_planar_runs_wide()
     #else
   return false;
     #endif
+}
+
+bool a2_planar_selects_wide(int channels)
+{
+    #if defined(NAM_A2_PLANAR_X86)
+  if (!a2_planar_runs_wide())
+    return false;
+  if (channels == 8)
+    return true;
+  if (channels != 3)
+    return false;
+      #if defined(_WIN32)
+  // Under Windows' x64 emulation, A2-Lite is faster on four lanes at every
+  // block size measured, and A2-Full on eight. See the header.
+  static const bool translated = translated_on_arm64();
+  return !translated;
+      #else
+  return true;
+      #endif
+    #else
+  (void)channels;
+  return false;
+    #endif
+}
+
+std::unique_ptr<DSP> create_a2_planar_model(int channels, std::vector<float> weights, double expected_sample_rate)
+{
+  const bool wide = a2_planar_selects_wide(channels);
+  return create_a2_planar_model(channels, std::move(weights), expected_sample_rate, wide);
 }
 
 std::unique_ptr<DSP> create_a2_planar_model(int channels, std::vector<float> weights, double expected_sample_rate,

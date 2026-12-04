@@ -217,6 +217,21 @@ void test_bit_identical_full()
 /// otherwise the tests above would be checking something nothing uses.
 void test_factory_selects_planar()
 {
+  assert(!nam::wavenet::a2_fast::a2_planar_selects_wide(0));
+  assert(!nam::wavenet::a2_fast::a2_planar_selects_wide(16));
+  if (!nam::wavenet::a2_fast::a2_planar_runs_wide())
+  {
+    assert(!nam::wavenet::a2_fast::a2_planar_selects_wide(3));
+    assert(!nam::wavenet::a2_fast::a2_planar_selects_wide(8));
+  }
+  else
+  {
+    assert(nam::wavenet::a2_fast::a2_planar_selects_wide(8));
+    #if !defined(_WIN32)
+    assert(nam::wavenet::a2_fast::a2_planar_selects_wide(3));
+    #endif
+  }
+
   for (const int channels : {3, 8})
   {
     const auto config = build_a2_config(channels);
