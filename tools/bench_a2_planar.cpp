@@ -242,11 +242,15 @@ bool bench_model(const LoadedModel& m, const Options& o)
     std::cerr << "[skip] " << m.path << ": no planar kernel for " << channels << " channels on this target\n";
     return true;
   }
-  // Where the planar model runs the eight-lane kernels, the four-lane ones it
-  // would otherwise run are checked and timed next to it.
-  std::unique_ptr<nam::DSP> narrow;
+  // Where the processor can run the eight-lane kernels, the lane width the
+  // planar model did not select is checked and timed next to it: four lanes
+  // where it selected eight, and eight where it selected four.
+  const bool selected_wide = nam::wavenet::a2_fast::a2_planar_selects_wide(channels);
+  std::unique_ptr<nam::DSP> other;
   if (nam::wavenet::a2_fast::a2_planar_runs_wide())
-    narrow = nam::wavenet::a2_fast::create_a2_planar_model(channels, m.weights, m.sample_rate, /*allow_wide=*/false);
+    other = nam::wavenet::a2_fast::create_a2_planar_model(channels, m.weights, m.sample_rate,
+                                                          /*allow_wide=*/!selected_wide);
+  const std::string other_name = selected_wide ? "planar-4" : "planar-8";
 
   const int total = static_cast<int>(o.seconds * m.sample_rate);
   std::vector<NAM_SAMPLE> input(total);
@@ -259,12 +263,12 @@ bool bench_model(const LoadedModel& m, const Options& o)
   }
   std::vector<NAM_SAMPLE> out_reference(total, static_cast<NAM_SAMPLE>(0));
   std::vector<NAM_SAMPLE> out_planar(total, static_cast<NAM_SAMPLE>(0));
-  std::vector<NAM_SAMPLE> out_narrow(narrow ? total : 0, static_cast<NAM_SAMPLE>(0));
+  std::vector<NAM_SAMPLE> out_other(other ? total : 0, static_cast<NAM_SAMPLE>(0));
 
   reference->Reset(m.sample_rate, o.buffer_size);
   planar->Reset(m.sample_rate, o.buffer_size);
-  if (narrow)
-    narrow->Reset(m.sample_rate, o.buffer_size);
+  if (other)
+    other->Reset(m.sample_rate, o.buffer_size);
 
   const std::string arch = (channels == 3) ? "A2-Lite" : "A2-Full";
   std::cout << "\n== " << m.path << (m.note.empty() ? "" : ("  [" + m.note + "]")) << "\n"
@@ -283,20 +287,22 @@ bool bench_model(const LoadedModel& m, const Options& o)
               << ", planar=" << out_planar[static_cast<size_t>(diff)] << "). Not timing.\n";
     return false;
   }
-  if (narrow)
+  if (other)
   {
-    run_pass(*narrow, input, out_narrow, o.buffer_size);
-    const long long diff4 = first_difference(out_reference, out_narrow);
-    if (diff4 >= 0)
+    run_pass(*other, input, out_other, o.buffer_size);
+    const long long diff_other = first_difference(out_reference, out_other);
+    if (diff_other >= 0)
     {
-      std::cerr << "   PARITY FAILED (four lanes): first difference at sample " << diff4 << " of " << total
-                << " (reference=" << out_reference[static_cast<size_t>(diff4)]
-                << ", planar=" << out_narrow[static_cast<size_t>(diff4)] << "). Not timing.\n";
+      std::cerr << "   PARITY FAILED (" << other_name << "): first difference at sample " << diff_other << " of "
+                << total << " (reference=" << out_reference[static_cast<size_t>(diff_other)]
+                << ", planar=" << out_other[static_cast<size_t>(diff_other)] << "). Not timing.\n";
       return false;
     }
   }
-  std::cout << "   parity: bit-identical over all " << total << " frames" << (narrow ? " (eight lanes, and four)" : "")
+  std::cout << "   parity: bit-identical over all " << total << " frames" << (other ? " (eight lanes, and four)" : "")
             << "\n";
+  std::cout << "   planar runs " << (selected_wide ? "eight" : "four") << " lanes"
+            << (other ? ", " + other_name + (selected_wide ? " four" : " eight") : std::string()) << "\n";
 
   // --- Warm up, then time -----------------------------------------------------
   const int warmup_passes = std::max(1, static_cast<int>(o.warmup_seconds / o.seconds + 0.5));
@@ -304,20 +310,22 @@ bool bench_model(const LoadedModel& m, const Options& o)
   {
     run_pass(*reference, input, out_reference, o.buffer_size);
     run_pass(*planar, input, out_planar, o.buffer_size);
-    if (narrow)
-      run_pass(*narrow, input, out_narrow, o.buffer_size);
+    if (other)
+      run_pass(*other, input, out_other, o.buffer_size);
   }
 
-  std::vector<double> t_reference, t_planar, t_narrow;
+  std::vector<double> t_reference, t_planar, t_other;
   t_reference.reserve(o.passes);
   t_planar.reserve(o.passes);
+  if (other)
+    t_other.reserve(o.passes);
   for (int i = 0; i < o.passes; i++)
   {
     // Interleaved, so a slow patch on the machine lands on both.
     t_reference.push_back(run_pass(*reference, input, out_reference, o.buffer_size));
     t_planar.push_back(run_pass(*planar, input, out_planar, o.buffer_size));
-    if (narrow)
-      t_narrow.push_back(run_pass(*narrow, input, out_narrow, o.buffer_size));
+    if (other)
+      t_other.push_back(run_pass(*other, input, out_other, o.buffer_size));
   }
 
   const Timing r = summarise(t_reference, o.accept_fraction);
@@ -331,13 +339,15 @@ bool bench_model(const LoadedModel& m, const Options& o)
             << std::setw(9) << r.slowest << "   " << std::setw(8) << (audio_ms / r.mean) << "\n";
   std::cout << "   planar          " << std::setw(8) << p.mean << " ms " << std::setw(9) << p.fastest << " "
             << std::setw(9) << p.slowest << "   " << std::setw(8) << (audio_ms / p.mean) << "\n";
-  if (narrow)
+  if (other)
   {
-    const Timing q = summarise(t_narrow, o.accept_fraction);
-    std::cout << "   planar-4        " << std::setw(8) << q.mean << " ms " << std::setw(9) << q.fastest << " "
-              << std::setw(9) << q.slowest << "   " << std::setw(8) << (audio_ms / q.mean) << "\n";
-    std::cout << std::setprecision(3) << "   eight lanes over four: " << (q.mean / p.mean) << "x on the mean, "
-              << (q.fastest / p.fastest) << "x on the fastest pass\n"
+    const Timing q = summarise(t_other, o.accept_fraction);
+    std::cout << "   " << other_name << "        " << std::setw(8) << q.mean << " ms " << std::setw(9) << q.fastest
+              << " " << std::setw(9) << q.slowest << "   " << std::setw(8) << (audio_ms / q.mean) << "\n";
+    const Timing& eight = selected_wide ? p : q;
+    const Timing& four = selected_wide ? q : p;
+    std::cout << std::setprecision(3) << "   eight lanes over four: " << (four.mean / eight.mean) << "x on the mean, "
+              << (four.fastest / eight.fastest) << "x on the fastest pass\n"
               << std::setprecision(2);
   }
   std::cout << std::setprecision(3) << "   speedup: " << (r.mean / p.mean) << "x on the mean, "

@@ -264,6 +264,41 @@
 // worth using here", which CPUID does not otherwise report. It keeps Sandy
 // Bridge and Ivy Bridge, AMD's Bulldozer line and Jaguar on four lanes.
 //
+// One exception, made per model: an x86-64 build that Windows runs translated
+// on ARM64 (its x64 emulation, Prism) runs A2-Lite on four lanes. The emulator
+// reports AVX2, so the test above passes, but what eight lanes are worth there
+// is what it makes of them. On a Snapdragon X Elite (X1E80100) under Windows
+// 11 26200, MSVC 19.44, bench_a2_planar over five seconds of audio a pass,
+// mean of the three test models, bit-identical throughout:
+//
+//   block   A2-Lite, eight over four   A2-Full, eight over four
+//   ------------------------------------------------------------
+//       8                      0.64x                      1.21x
+//      16                      0.83x                      1.25x
+//      32                      0.86x                      1.52x
+//      64                      0.92x                      1.57x
+//     128                      0.96x                      1.60x
+//     256                      0.96x                      1.59x
+//    1024                      0.96x                      1.58x
+//
+//   * 13 block sizes from 8 to 1024 frames: A2-Lite is slower on eight lanes
+//     at every one, for each model on its own (0.97x at best), and A2-Full
+//     faster at every one (1.12x at worst, at 12 frames). Below eight frames
+//     the two are the same code. So the exception depends on the model and not
+//     on the block size, and A2-Full keeps eight lanes under emulation.
+//   * Why A2-Lite loses there was not established. What it is not is a
+//     difference in output: the four-lane kernels are the ones every x86-64
+//     part without AVX2 runs, held to the same reference.
+//   * IsWow64Process2 is what tells (see translated_on_arm64() in
+//     a2_planar.cpp): it gives ARM64 as the native machine to an emulated
+//     process, where GetNativeSystemInfo says AMD64 and CPUID says what the
+//     emulator chooses. It is asked once per process, when the first A2-Lite
+//     model is built on a processor that can run eight lanes, and on an x86-64
+//     machine the native machine it reports is AMD64, so nothing changes there.
+//
+// a2_planar_runs_wide() says whether the processor can run eight lanes, and
+// a2_planar_selects_wide() whether a model of a given width does.
+//
 // Measured on the Core i5-8500T, bit-identical to a2_fast throughout:
 //
 //   compiler     submodel   vs a2_fast  vs four lanes  conditions
@@ -297,10 +332,10 @@
 // the parts that have AVX2 and execute a 256-bit operation as two 128-bit
 // halves (Zen and Zen+, and Intel's E-cores), where eight lanes should be
 // level with four rather than ahead of it; Apple clang; an x86-64 build
-// running translated on ARM, where Rosetta 2 and Windows' Prism both report
-// AVX2 in their current versions and what they make of a 256-bit operation
-// is theirs to decide; and the parts with AVX and no AVX2, which is why the
-// selection leaves them where they were.
+// running translated under Rosetta 2, which reports AVX2 in its current
+// versions as Prism does and may or may not treat eight lanes the way Prism
+// does, so the exception above leaves it alone; and the parts with AVX and no
+// AVX2, which is why the selection leaves them where they were.
 //
 // The kernels are shaped by three compilers, and each difference is at the
 // point in a2_planar.cpp where it is made: accumulators are named variables
@@ -382,24 +417,39 @@ namespace wavenet
 namespace a2_fast
 {
 
-/// \brief Build the planar model for an A2 submodel.
+/// \brief Build the planar model for an A2 submodel, on the kernels that
+///        a2_planar_selects_wide() picks for it here.
 /// \param channels 3 (A2-Lite) or 8 (A2-Full); anything else yields nullptr.
 /// \param weights The A2 weight stream, consumed in A2FastModel's order.
 /// \param expected_sample_rate Passed through to DSP.
-/// \param allow_wide On x86-64, whether the model may run the eight-lane
-///        kernels where the processor has them. They produce the same bits as
-///        the four-lane ones, so this exists for the tests and the benchmark,
-///        which need to reach both. Ignored on ARM.
 /// \return The model, or nullptr when this channel count has no planar kernel
 ///         (the caller then falls back to A2FastModel).
-std::unique_ptr<DSP> create_a2_planar_model(int channels, std::vector<float> weights, double expected_sample_rate,
-                                            bool allow_wide = true);
+std::unique_ptr<DSP> create_a2_planar_model(int channels, std::vector<float> weights, double expected_sample_rate);
 
-/// \brief Whether a planar model built here and now runs eight-lane kernels.
-/// \return True on x86-64 when the processor and the operating system support
-///         them; false on ARM, and on x86-64 parts that take the four-lane
-///         kernels.
+/// \brief Build the planar model for an A2 submodel at a lane width of the
+///        caller's choosing.
+/// \param allow_wide On x86-64, whether the model runs the eight-lane kernels
+///        where the processor has them (a2_planar_runs_wide()); false holds it
+///        to four lanes. Both widths produce the same bits, so this exists for
+///        the tests and the benchmark, which need to reach both whatever the
+///        selection is. Ignored on ARM.
+/// The other parameters and the return value are as above.
+std::unique_ptr<DSP> create_a2_planar_model(int channels, std::vector<float> weights, double expected_sample_rate,
+                                            bool allow_wide);
+
+/// \brief Whether the processor and the operating system here can run the
+///        eight-lane kernels.
+/// \return True on x86-64 parts that report AVX2 and an operating system that
+///         saves the YMM state; false on ARM and on every other x86-64 part.
 bool a2_planar_runs_wide();
+
+/// \brief Whether a planar model of this width built here runs the eight-lane
+///        kernels.
+/// \return a2_planar_runs_wide() for supported widths (3 and 8 channels),
+///         except for A2-Lite (3 channels) in an x86-64 process that Windows
+///         runs translated on ARM64, which is faster on four lanes there.
+///         False on ARM and for channel counts with no planar kernel.
+bool a2_planar_selects_wide(int channels);
 
 } // namespace a2_fast
 } // namespace wavenet
